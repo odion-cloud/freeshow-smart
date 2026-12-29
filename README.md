@@ -1,30 +1,17 @@
-# FreeShow Smart
+# FreeShow Smart (Headless Native Rust Backend + Svelte Components)
 
-Standalone native Rust AI Smart module for [FreeShow](https://freeshow.app/) — completely separate from FreeShow's core bundle so it runs with minimal RAM (~80 MB active on TinyASR), zero Electron renderer stalls, and clean one-click install/update/uninstall from FreeShow.
+Standalone native Rust AI Smart module for [FreeShow](https://freeshow.app/). FreeShow renders all Smart tab panels natively inside FreeShow using its own Svelte components — no separate browser dashboard.
 
-## Features
+## What's Inside `v1.1.0`
 
-- **Native Rust TinyASR (AVX-512)**: ~6.7× RT on 2 CPU threads with ~80 MB active RAM and built-in Silero VAD.
-- **Native ONNX Runtime (Dynamic `onnxruntime.dll`)**: Supports **Kirinki-110M** (Parakeet-TDT-110M English dictation) and **Minko Voice Isolation** (`voicelock_pit_int8.onnx`).
-- **Auto-Detects Existing Models**: Scans `%APPDATA%\freeshow\bin\` immediately on startup — models you already downloaded in FreeShow (`peel-listen-1`, `tinyasr-en`, `kirinki-110m`, `sherpa-parakeet-v2-en`, `cohere-nano-q4`, `earshot-nano-q4`, `minko-voice-isolation`, `gtcrn-denoiser`, `dpdfnet-denoiser`, `yamnet-scene`, `wespeaker-voice-lock`, `brain-qwen25-05b`, `brain-qwen3-06b`) are ready with **zero re-downloading**.
-- **Standalone Web UI** (`http://127.0.0.1:5520`): Live Transcript & Scriptures, Models, Notes archive, and Native Settings.
-- **Zero-Lag Scripture Engine**: Reads local FreeShow `.fsb` Bibles and projects live via FreeShow's REST API (`http://127.0.0.1:5506`).
-- **Disk-Backed Notes**: Streams transcripts directly to `%USERPROFILE%\Documents\FreeShow\Notes\*.txt` and caps RAM usage so multi-hour sermons never slow down.
-
-## CLI Usage
-
-```powershell
-# Run standalone daemon + Web UI on http://127.0.0.1:5520
-.\freeshow-smart.exe
-
-# Benchmark TinyASR or Kirinki-110M against a 16 kHz mono WAV
-.\freeshow-smart.exe --bench pastor8.wav --engine tinyasr
-.\freeshow-smart.exe --bench pastor8.wav --engine kirinki
-
-# Benchmark Minko Voice Isolation (voicelock_pit_int8.onnx)
-.\freeshow-smart.exe --bench-minko pastor8.wav
-```
-
-## Module Manifest
-
-FreeShow checks `module.json` and GitHub Releases (`odion-cloud/freeshow-smart`) to install, update, and uninstall this module cleanly inside `%APPDATA%\freeshow\modules\freeshow-smart\`.
+- **Native Rust Unified STT Manager** (`src/stt_manager.rs`, `src/sherpa_ffi.rs`, `src/ort_models.rs`, `src/audio_pipeline.rs`):
+  - **Peel Listen 1 (71 MB INT8)** — **30.6× RT**, **366 MB RSS** (native `sherpa-onnx-c-api.dll` FFI + exact `_tidy()` detokenizer)
+  - **Sherpa Parakeet TDT 0.6B v2 EN** — **7.6× RT**, **5.9% WER**
+  - **Kirinki-110M (193 MB ONNX INT8)** — **19.1× RT**, **328 MB RSS** (native `ort` dynamic load)
+  - **Telegram TinyASR INT4 (38 MB)** — **3.6× RT streaming**, **80 MB RSS** (native Rust AVX-512)
+  - **Minko Voice Isolation (`voicelock_pit_int8.onnx`)** — optional addon (0.5× RT laptop CPU, OFF by default)
+- **Headless HTTP + Threaded SSE Server** (`http://127.0.0.1:5520`):
+  - `GET /health`, `GET /events` (SSE), `POST /stt/start`, `POST /stt/audio` (raw PCM16), `POST /stt/pause|resume|flush|stop|scene`, `GET /models`, `GET /bibles`, `GET /devices`, `GET /status`, `GET/POST /config`.
+- **Packaged FreeShow Smart Svelte Components** (`svelte/` + `svelte/manifest.json`):
+  - Live Transcript (`AISidebar.svelte`), Summary Notes (`AILayout.svelte`), Detection Queue (`AIContent.svelte`), Activity Timeline (`AITabs.svelte`), Smart Monitor (`AIInfo.svelte`), `SmartSession.svelte`, `SuperSmartOverlay.svelte`, `SmartSettings.svelte`, `SmartModelsTab.svelte`, `SmartTabs.svelte`, `AutoScriptureOptions.svelte`, `RichNoteEditor.svelte`.
+- **Auto-starts on FreeShow launch** once installed, stops cleanly on exit.

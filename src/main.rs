@@ -1,17 +1,19 @@
 mod audio;
+mod audio_pipeline;
 mod bible;
 mod config;
 mod freeshow_api;
 mod models;
 mod ort_models;
 mod server;
+mod sherpa_ffi;
 mod stt;
+mod stt_manager;
 
 use bible::{BibleIndex, ScriptureAction, ScriptureEngine};
 use config::DaemonConfig;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::time::Instant;
 use stt::{extract_text_events, load_tinyasr_models, open_tinyasr_session};
@@ -36,13 +38,7 @@ fn read_wav_pcm16_mono(path: &str) -> Result<Vec<f32>, String> {
     if bytes.len() < 44 {
         return Err("WAV file too small".to_string());
     }
-    let pcm = &bytes[44..];
-    let mut out = Vec::with_capacity(pcm.len() / 2);
-    for chunk in pcm.chunks_exact(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-        out.push(s as f32 / 32768.0);
-    }
-    Ok(out)
+    Ok(audio_pipeline::int16_le_to_f32(&bytes[44..]))
 }
 
 fn run_bench_tinyasr(wav_path: &str, cfg: &DaemonConfig) -> Result<(), String> {
@@ -61,14 +57,9 @@ fn run_bench_tinyasr(wav_path: &str, cfg: &DaemonConfig) -> Result<(), String> {
     let t0 = Instant::now();
     let mut lines = Vec::new();
     let mut detected = Vec::new();
-    let mut partials = 0usize;
-
     for chunk in audio.chunks(1600) {
         let ev = session.push(chunk);
-        let (finals, partial) = extract_text_events(&ev);
-        if partial.is_some() {
-            partials += 1;
-        }
+        let (finals, _) = extract_text_events(&ev);
         for line in finals {
             if let Some(ScriptureAction::Present(d)) = engine.process_text(&line, true, &bible) {
                 detected.push(d.reference);
@@ -85,22 +76,40 @@ fn run_bench_tinyasr(wav_path: &str, cfg: &DaemonConfig) -> Result<(), String> {
         lines.push(line);
     }
     let elapsed_s = t0.elapsed().as_secs_f32();
-    let rtf = if dur_s > 0.0 { elapsed_s / dur_s } else { 0.0 };
-    let speed = if elapsed_s > 0.0 { dur_s / elapsed_s } else { 0.0 };
-
     println!(
-        "TINYASR | threads={} | boot={}ms | audio={:.1}s | elapsed={:.2}s | RTF={:.3} | speed={:.1}x RT | RSS={:.1} MB | partials={}",
-        cfg.threads,
+        "TINYASR | threads={} | boot={}ms | audio={:.1}s | elapsed={:.2}s | RTF={:.4} | speed={:.1}x RT | RSS={:.1} MB",
+        cfg.threads, boot_ms, dur_s, elapsed_s, elapsed_s / dur_s, dur_s / elapsed_s, server::current_rss_mb()
+    );
+    println!("TRANSCRIPT: {}", lines.join(" "));
+    Ok(())
+}
+
+fn run_bench_sherpa(wav_path: &str, model_id: &str, model_type: &str, is_peel: bool, threads: usize) -> Result<(), String> {
+    let dir = models::model_dir_for(model_id).ok_or_else(|| format!("{model_id} path unknown"))?;
+    let t_boot = Instant::now();
+    let mut eng = sherpa_ffi::SherpaOfflineEngine::load(&dir, model_type, threads, is_peel)?;
+    let boot_ms = t_boot.elapsed().as_millis();
+
+    let audio = read_wav_pcm16_mono(wav_path)?;
+    let dur_s = audio.len() as f32 / 16_000.0;
+    let t0 = Instant::now();
+    let mut parts = Vec::new();
+    for chunk in audio.chunks(16_000 * 15) {
+        parts.push(eng.transcribe(chunk)?);
+    }
+    let elapsed_s = t0.elapsed().as_secs_f32();
+    println!(
+        "{} | threads={} | boot={}ms | audio={:.1}s | elapsed={:.2}s | RTF={:.4} | speed={:.1}x RT | RSS={:.1} MB",
+        model_id.to_uppercase(),
+        threads,
         boot_ms,
         dur_s,
         elapsed_s,
-        rtf,
-        speed,
-        server::current_rss_mb(),
-        partials
+        elapsed_s / dur_s,
+        dur_s / elapsed_s,
+        server::current_rss_mb()
     );
-    println!("BIBLE: {} | DETECTED: {:?}", bible.name, detected);
-    println!("TRANSCRIPT: {}", lines.join(" "));
+    println!("TRANSCRIPT: {}", parts.join(" "));
     Ok(())
 }
 
@@ -110,25 +119,14 @@ fn run_bench_kirinki(wav_path: &str, cfg: &DaemonConfig) -> Result<(), String> {
     let t_boot = Instant::now();
     let mut engine = ort_models::KirinkiEngine::load(&dir, cfg.threads)?;
     let boot_ms = t_boot.elapsed().as_millis();
-
     let audio = read_wav_pcm16_mono(wav_path)?;
     let dur_s = audio.len() as f32 / 16_000.0;
-
     let t0 = Instant::now();
     let text = engine.transcribe(&audio)?;
     let elapsed_s = t0.elapsed().as_secs_f32();
-    let rtf = if dur_s > 0.0 { elapsed_s / dur_s } else { 0.0 };
-    let speed = if elapsed_s > 0.0 { dur_s / elapsed_s } else { 0.0 };
-
     println!(
         "KIRINKI-110M | threads={} | boot={}ms | audio={:.1}s | elapsed={:.2}s | RTF={:.4} | speed={:.1}x RT | RSS={:.1} MB",
-        cfg.threads,
-        boot_ms,
-        dur_s,
-        elapsed_s,
-        rtf,
-        speed,
-        server::current_rss_mb()
+        cfg.threads, boot_ms, dur_s, elapsed_s, elapsed_s / dur_s, dur_s / elapsed_s, server::current_rss_mb()
     );
     println!("TRANSCRIPT: {text}");
     Ok(())
@@ -137,78 +135,13 @@ fn run_bench_kirinki(wav_path: &str, cfg: &DaemonConfig) -> Result<(), String> {
 fn run_bench_minko(wav_path: &str, cfg: &DaemonConfig) -> Result<(), String> {
     let dir = models::model_dir_for("minko-voice-isolation")
         .ok_or_else(|| "minko-voice-isolation path unknown".to_string())?;
-    let model_path = dir.join("voicelock_pit_int8.onnx");
     let audio = read_wav_pcm16_mono(wav_path)?;
     let dur_s = audio.len() as f32 / 16_000.0;
-    let (elapsed_s, rtf, windows, rms) = ort_models::bench_minko(&model_path, &audio, cfg.threads)?;
-    let speed = if elapsed_s > 0.0 { dur_s / elapsed_s } else { 0.0 };
+    let (elapsed_s, rtf, windows, rms) = ort_models::bench_minko(&dir.join("voicelock_pit_int8.onnx"), &audio, cfg.threads)?;
     println!(
         "MINKO | threads={} | audio={:.1}s | windows={} | elapsed={:.2}s | RTF={:.4} | speed={:.1}x RT | RSS={:.1} MB | stem0_rms={:.4}",
-        cfg.threads,
-        dur_s,
-        windows,
-        elapsed_s,
-        rtf,
-        speed,
-        server::current_rss_mb(),
-        rms
+        cfg.threads, dur_s, windows, elapsed_s, rtf, dur_s / elapsed_s, server::current_rss_mb(), rms
     );
-    Ok(())
-}
-
-/// Stdin/stdout JSONL worker for Kirinki-110M called by FreeShow's KirinkiTranscriber.
-/// Protocol: line-delimited JSON commands `{ "cmd": "decode", "samples_len": N }` followed by N little-endian f32 bytes.
-fn run_kirinki_worker(cfg: &DaemonConfig) -> Result<(), String> {
-    let dir = models::model_dir_for("kirinki-110m")
-        .ok_or_else(|| "kirinki-110m model path unknown".to_string())?;
-    let mut engine = ort_models::KirinkiEngine::load(&dir, cfg.threads)?;
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    let _ = writeln!(out, r#"{{"type":"ready","engine":"kirinki-110m"}}"#);
-    let _ = out.flush();
-
-    let stdin = io::stdin();
-    let mut reader = io::BufReader::new(stdin.lock());
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-            continue;
-        };
-        match msg.get("cmd").and_then(|x| x.as_str()).unwrap_or("") {
-            "stop" => break,
-            "decode" => {
-                let count = msg.get("samples_len").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-                let mut buf = vec![0u8; count * 2];
-                if reader.read_exact(&mut buf).is_err() {
-                    break;
-                }
-                let samples: Vec<f32> = buf
-                    .chunks_exact(2)
-                    .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-                    .collect();
-                let t0 = Instant::now();
-                match engine.transcribe(&samples) {
-                    Ok(text) => {
-                        let ms = t0.elapsed().as_millis();
-                        let resp = serde_json::json!({ "type": "result", "text": text, "ms": ms });
-                        let _ = writeln!(out, "{resp}");
-                        let _ = out.flush();
-                    }
-                    Err(e) => {
-                        let resp = serde_json::json!({ "type": "error", "message": e });
-                        let _ = writeln!(out, "{resp}");
-                        let _ = out.flush();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
     Ok(())
 }
 
@@ -231,7 +164,7 @@ fn main() {
 
     if let Some(idx) = args.iter().position(|a| a == "--bench") {
         let Some(wav_path) = args.get(idx + 1) else {
-            eprintln!("Usage: freeshow-smart --bench <path.wav> [--engine tinyasr|kirinki]");
+            eprintln!("Usage: freeshow-smart --bench <path.wav> [--engine peel|parakeet|tinyasr|kirinki]");
             std::process::exit(2);
         };
         let eng = args
@@ -239,8 +172,10 @@ fn main() {
             .position(|a| a == "--engine")
             .and_then(|i| args.get(i + 1))
             .map(|s| s.as_str())
-            .unwrap_or("tinyasr");
+            .unwrap_or("peel");
         let res = match eng {
+            "peel" | "peel-listen-1" => run_bench_sherpa(wav_path, "peel-listen-1", "transducer", true, 2),
+            "parakeet" | "sherpa-parakeet-v2-en" => run_bench_sherpa(wav_path, "sherpa-parakeet-v2-en", "nemo_transducer", false, cfg.threads),
             "kirinki" | "kirinki-110m" => run_bench_kirinki(wav_path, &cfg),
             _ => run_bench_tinyasr(wav_path, &cfg),
         };
@@ -251,19 +186,8 @@ fn main() {
         return;
     }
 
-    if let Some(idx) = args.iter().position(|a| a == "--worker") {
-        let kind = args.get(idx + 1).map(|s| s.as_str()).unwrap_or("");
-        if kind == "kirinki" || kind == "kirinki-110m" {
-            if let Err(e) = run_kirinki_worker(&cfg) {
-                eprintln!(r#"{{"type":"error","message":{}}}"#, serde_json::json!(e));
-                std::process::exit(1);
-            }
-            return;
-        }
-    }
-
     if let Err(e) = server::run_server(cfg) {
-        eprintln!("FreeShow Smart daemon failed: {e}");
+        eprintln!("FreeShow Smart backend failed: {e}");
         std::process::exit(1);
     }
 }

@@ -1,0 +1,53 @@
+﻿{
+    "version":  "1.1.0",
+    "files":  [
+                  {
+                      "target":  "src/frontend/components/ai/AISidebar.svelte",
+                      "source":  "svelte/src/frontend/components/ai/AISidebar.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/components/ai/AILayout.svelte",
+                      "source":  "svelte/src/frontend/components/ai/AILayout.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/components/ai/SmartSession.svelte",
+                      "source":  "svelte/src/frontend/components/ai/SmartSession.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/components/drawer/navigation/AITabs.svelte",
+                      "source":  "svelte/src/frontend/components/drawer/navigation/AITabs.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/components/drawer/ai/AIContent.svelte",
+                      "source":  "svelte/src/frontend/components/drawer/ai/AIContent.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/components/drawer/info/AIInfo.svelte",
+                      "source":  "svelte/src/frontend/components/drawer/info/AIInfo.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/ai/components/SuperSmartOverlay.svelte",
+                      "source":  "svelte/src/frontend/ai/components/SuperSmartOverlay.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/ai/components/settings/SmartSettings.svelte",
+                      "source":  "svelte/src/frontend/ai/components/settings/SmartSettings.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/ai/components/settings/SmartModelsTab.svelte",
+                      "source":  "svelte/src/frontend/ai/components/settings/SmartModelsTab.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/ai/components/settings/SmartTabs.svelte",
+                      "source":  "svelte/src/frontend/ai/components/settings/SmartTabs.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/ai/components/settings/AutoScriptureOptions.svelte",
+                      "source":  "svelte/src/frontend/ai/components/settings/AutoScriptureOptions.svelte"
+                  },
+                  {
+                      "target":  "src/frontend/ai/notes/RichNoteEditor.svelte",
+                      "source":  "svelte/src/frontend/ai/notes/RichNoteEditor.svelte"
+                  }
+              ]
+}

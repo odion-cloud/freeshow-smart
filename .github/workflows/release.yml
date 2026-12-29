@@ -21,9 +21,9 @@ jobs:
       - name: Package zip
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/pkg/ui | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
           Copy-Item target/release/freeshow-smart.exe dist/pkg/
-          Copy-Item ui/* dist/pkg/ui/
+          Copy-Item -Recurse svelte dist/pkg/svelte
           Copy-Item module.json dist/pkg/
           Copy-Item README.md dist/pkg/
           Compress-Archive -Path dist/pkg/* -DestinationPath dist/freeshow-smart-win-x64.zip -Force

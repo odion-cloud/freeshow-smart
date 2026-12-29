@@ -1,0 +1,484 @@
+//! Unified native Rust STT Manager replacing Electron's TS SpeechToTextManager,
+//! SherpaTranscriber/sherpaWorker, TinyAsrTranscriber/tinyasrWorker, and KirinkiTranscriber.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::audio::start_mic_capture;
+use crate::audio_pipeline::{
+    filter_hallucinations, normalize_quiet_audio, LiveSegmenter, SAMPLE_RATE,
+};
+use crate::config::DaemonConfig;
+use crate::models::model_dir_for;
+use crate::ort_models::KirinkiEngine;
+use crate::sherpa_ffi::SherpaOfflineEngine;
+use crate::stt::{extract_text_events, load_tinyasr_models, open_tinyasr_session, SessionHygiene};
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSttRequest {
+    pub model: Option<String>,
+    pub language: Option<String>,
+    pub input_profile: Option<String>,
+    pub strict_english_guard: Option<bool>,
+    pub threads: Option<usize>,
+    pub use_mic: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SttStatus {
+    pub state: String,
+    pub model: String,
+    pub vad_state: String,
+    pub scene: String,
+    pub ewma_rtf: f32,
+    pub last_error: Option<String>,
+}
+
+/// Thread-safe SSE broadcast hub so long-lived `/events` streams never block `/stt/audio`.
+#[derive(Clone, Default)]
+pub struct EventBus {
+    subscribers: Arc<Mutex<Vec<SyncSender<String>>>>,
+}
+
+impl EventBus {
+    pub fn subscribe(&self) -> Receiver<String> {
+        let (tx, rx) = mpsc::sync_channel(128);
+        self.subscribers.lock().unwrap().push(tx);
+        rx
+    }
+
+    pub fn emit(&self, event: Value) {
+        let payload = format!("data: {}\n\n", event);
+        let mut subs = self.subscribers.lock().unwrap();
+        subs.retain(|tx| match tx.try_send(payload.clone()) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => true, // keep live client, shed oldest overflow
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        });
+    }
+}
+
+enum WorkerCmd {
+    Pause,
+    Resume,
+    Flush,
+    Stop,
+}
+
+enum ActiveBackend {
+    TinyAsr(tinyasr::Session<'static>),
+    Sherpa(SherpaOfflineEngine),
+    Kirinki(KirinkiEngine),
+}
+
+// SAFETY: only accessed from the single STT worker thread.
+unsafe impl Send for ActiveBackend {}
+
+pub struct SttManager {
+    pub bus: EventBus,
+    pub status: Arc<Mutex<SttStatus>>,
+    pcm_tx: Option<SyncSender<Vec<f32>>>,
+    cmd_tx: Option<mpsc::Sender<WorkerCmd>>,
+    stop_flag: Option<Arc<AtomicBool>>,
+}
+
+impl SttManager {
+    pub fn new(default_model: &str) -> Self {
+        Self {
+            bus: EventBus::default(),
+            status: Arc::new(Mutex::new(SttStatus {
+                state: "idle".to_string(),
+                model: default_model.to_string(),
+                vad_state: "listening".to_string(),
+                scene: "speech".to_string(),
+                ewma_rtf: 0.0,
+                last_error: None,
+            })),
+            pcm_tx: None,
+            cmd_tx: None,
+            stop_flag: None,
+        }
+    }
+
+    pub fn snapshot(&self) -> SttStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub fn push_audio(&self, samples: Vec<f32>) {
+        if samples.is_empty() {
+            return;
+        }
+        if let Some(ref tx) = self.pcm_tx {
+            let _ = tx.try_send(samples);
+        }
+    }
+
+    pub fn pause(&self) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(WorkerCmd::Pause);
+        }
+        let mut st = self.status.lock().unwrap();
+        if st.state == "listening" {
+            st.state = "paused".to_string();
+            st.vad_state = "listening".to_string();
+            self.bus.emit(json!({ "type": "interim", "text": "" }));
+            self.bus.emit(json!({ "type": "status", "state": "paused", "vadState": "listening" }));
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(WorkerCmd::Resume);
+        }
+        let mut st = self.status.lock().unwrap();
+        if st.state == "paused" {
+            st.state = "listening".to_string();
+            self.bus.emit(json!({ "type": "status", "state": "listening", "vadState": st.vad_state }));
+        }
+    }
+
+    pub fn flush(&self) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(WorkerCmd::Flush);
+        }
+    }
+
+    pub fn set_scene(&self, scene: &str) {
+        let mut st = self.status.lock().unwrap();
+        st.scene = scene.to_string();
+        self.bus.emit(json!({ "type": "scene", "scene": scene }));
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(flag) = self.stop_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(WorkerCmd::Stop);
+        }
+        self.pcm_tx = None;
+        let mut st = self.status.lock().unwrap();
+        st.state = "idle".to_string();
+        st.vad_state = "listening".to_string();
+        self.bus.emit(json!({ "type": "interim", "text": "" }));
+        self.bus.emit(json!({ "type": "status", "state": "stopped", "vadState": "listening" }));
+    }
+
+    pub fn start(
+        &mut self,
+        req: StartSttRequest,
+        cfg: &DaemonConfig,
+        on_segment: Arc<dyn Fn(String, bool) + Send + Sync>,
+    ) -> Result<(), String> {
+        self.stop();
+
+        let model_id = req
+            .model
+            .unwrap_or_else(|| cfg.active_model.clone())
+            .trim()
+            .to_string();
+        let threads = req.threads.unwrap_or(cfg.threads).clamp(1, 4);
+        let strict_en = req.strict_english_guard.unwrap_or(true);
+        let input_profile = req.input_profile.unwrap_or_else(|| "room".to_string());
+        let language = req.language.unwrap_or_else(|| cfg.language.clone());
+        let use_mic = req.use_mic.unwrap_or(false);
+
+        let (pcm_tx, pcm_rx): (SyncSender<Vec<f32>>, Receiver<Vec<f32>>) = mpsc::sync_channel(48);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_flag.clone();
+        let bus = self.bus.clone();
+        let status = self.status.clone();
+        let cfg_clone = cfg.clone();
+
+        if use_mic {
+            let mic_device = cfg.mic_device.clone();
+            let mic_tx = pcm_tx.clone();
+            let mic_stop = stop_flag.clone();
+            thread::spawn(move || {
+                if let Ok(_mic) = start_mic_capture(&mic_device, mic_tx) {
+                    while !mic_stop.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            });
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+
+        thread::spawn(move || {
+            let model_dir = match model_dir_for(&model_id) {
+                Some(d) => d,
+                None => {
+                    let _ = ready_tx.send(Err(format!("Unsupported local Rust model: {model_id}")));
+                    return;
+                }
+            };
+
+            let mut tinyasr_models_box: Option<&'static tinyasr::Models> = None;
+            let mut backend = match model_id.as_str() {
+                "tinyasr-en" => match load_tinyasr_models(&cfg_clone.model_dir, threads) {
+                    Ok(m) => {
+                        let leaked: &'static tinyasr::Models = Box::leak(Box::new(m));
+                        tinyasr_models_box = Some(leaked);
+                        match open_tinyasr_session(leaked, &cfg_clone) {
+                            Ok(s) => ActiveBackend::TinyAsr(s),
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                },
+                "peel-listen-1" => match SherpaOfflineEngine::load(&model_dir, "transducer", 2, true) {
+                    Ok(e) => ActiveBackend::Sherpa(e),
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                },
+                "sherpa-parakeet-v2-en" => match SherpaOfflineEngine::load(&model_dir, "nemo_transducer", threads.min(3), false) {
+                    Ok(e) => ActiveBackend::Sherpa(e),
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                },
+                "kirinki-110m" => match KirinkiEngine::load(&model_dir, threads) {
+                    Ok(e) => ActiveBackend::Kirinki(e),
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                },
+                other => {
+                    let _ = ready_tx.send(Err(format!("Model '{other}' is not a native Rust STT engine")));
+                    return;
+                }
+            };
+
+            {
+                let mut st = status.lock().unwrap();
+                st.state = "listening".to_string();
+                st.model = model_id.clone();
+                st.vad_state = "listening".to_string();
+                st.last_error = None;
+            }
+            bus.emit(json!({ "type": "status", "state": "listening", "model": model_id, "vadState": "listening" }));
+            let _ = ready_tx.send(Ok(()));
+
+            let max_seg = match model_id.as_str() {
+                "peel-listen-1" => (3.6 * SAMPLE_RATE as f32) as usize,
+                "kirinki-110m" => (4.5 * SAMPLE_RATE as f32) as usize,
+                _ => (4.2 * SAMPLE_RATE as f32) as usize,
+            };
+            let mut segmenter = LiveSegmenter::new(max_seg);
+            let mut paused = false;
+            let mut hygiene = SessionHygiene::new();
+            let mut queue: VecDeque<crate::audio_pipeline::SegmentedUtterance> = VecDeque::new();
+            let mut last_vad = "listening";
+
+            let emit_vad = |next: &'static str, last: &mut &'static str| {
+                if *last != next {
+                    *last = next;
+                    if let Ok(mut st) = status.lock() {
+                        st.vad_state = next.to_string();
+                    }
+                    bus.emit(json!({ "type": "vad", "vadState": next }));
+                }
+            };
+
+            while !stop_clone.load(Ordering::Relaxed) {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        WorkerCmd::Pause => {
+                            paused = true;
+                            segmenter.reset();
+                            queue.clear();
+                            emit_vad("listening", &mut last_vad);
+                        }
+                        WorkerCmd::Resume => {
+                            paused = false;
+                            segmenter.reset();
+                            queue.clear();
+                            if let (ActiveBackend::TinyAsr(ref mut s), Some(m)) = (&mut backend, tinyasr_models_box) {
+                                if let Ok(fresh) = open_tinyasr_session(m, &cfg_clone) {
+                                    *s = fresh;
+                                }
+                            }
+                            hygiene.reset();
+                        }
+                        WorkerCmd::Flush => {
+                            if !paused {
+                                if let Some(u) = segmenter.flush() {
+                                    queue.push_back(u);
+                                }
+                            }
+                        }
+                        WorkerCmd::Stop => {
+                            stop_clone.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let chunk = match pcm_rx.recv_timeout(Duration::from_millis(60)) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        if !queue.is_empty() {
+                            Vec::new()
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                if paused {
+                    continue;
+                }
+
+                if let ActiveBackend::TinyAsr(ref mut session) = backend {
+                    if !chunk.is_empty() {
+                        let t0 = Instant::now();
+                        let ev = session.push(&chunk);
+                        let dt = t0.elapsed().as_secs_f32();
+                        let audio_s = chunk.len() as f32 / SAMPLE_RATE as f32;
+                        if audio_s > 0.0 {
+                            if let Ok(mut st) = status.lock() {
+                                st.ewma_rtf = 0.85 * st.ewma_rtf + 0.15 * (dt / audio_s);
+                            }
+                        }
+                        let (finals, partial) = extract_text_events(&ev);
+                        if let Some(p) = partial {
+                            hygiene.mark_speech();
+                            emit_vad("speaking", &mut last_vad);
+                            let clean = filter_hallucinations(&p, strict_en, 500, false);
+                            bus.emit(json!({ "type": "interim", "text": clean }));
+                        }
+                        for line in finals {
+                            hygiene.mark_speech();
+                            let clean = filter_hallucinations(&line, strict_en, 1500, false);
+                            if !clean.is_empty() {
+                                bus.emit(json!({
+                                    "type": "transcript",
+                                    "text": clean,
+                                    "utteranceEnd": true,
+                                    "language": language
+                                }));
+                                on_segment(clean, true);
+                            }
+                            bus.emit(json!({ "type": "interim", "text": "" }));
+                            emit_vad("listening", &mut last_vad);
+                        }
+                        if hygiene.should_quiet_recycle(false) {
+                            if let Some(m) = tinyasr_models_box {
+                                if let Ok(fresh) = open_tinyasr_session(m, &cfg_clone) {
+                                    *session = fresh;
+                                    hygiene.reset();
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if !chunk.is_empty() {
+                    for seg in segmenter.feed(&chunk) {
+                        queue.push_back(seg);
+                    }
+                    // Shed stale backlog so live speech stays real-time
+                    while queue.len() > 2 {
+                        queue.pop_front();
+                    }
+                    if segmenter.is_speaking() && queue.is_empty() {
+                        emit_vad("speaking", &mut last_vad);
+                    }
+                }
+
+                if let Some(job) = queue.pop_front() {
+                    let dur_ms = (job.audio.len() as u64 * 1000) / SAMPLE_RATE as u64;
+                    if dur_ms < 240 {
+                        continue;
+                    }
+                    emit_vad("processing", &mut last_vad);
+                    let prepared = if input_profile == "soundboard" {
+                        job.audio
+                    } else {
+                        normalize_quiet_audio(&job.audio, 0.08, 0.008, 2.2)
+                    };
+                    let t0 = Instant::now();
+                    let decoded = match &mut backend {
+                        ActiveBackend::Sherpa(eng) => eng.transcribe(&prepared),
+                        ActiveBackend::Kirinki(eng) => eng.transcribe(&prepared),
+                        ActiveBackend::TinyAsr(_) => Ok(String::new()),
+                    };
+                    let dt = t0.elapsed().as_secs_f32();
+                    let audio_s = (dur_ms as f32) / 1000.0;
+                    if audio_s > 0.0 {
+                        if let Ok(mut st) = status.lock() {
+                            st.ewma_rtf = 0.75 * st.ewma_rtf + 0.25 * (dt / audio_s);
+                        }
+                    }
+                    match decoded {
+                        Ok(raw) => {
+                            let clean = filter_hallucinations(&raw, strict_en, dur_ms, job.low_rms);
+                            if !clean.is_empty() {
+                                let start_ms = (job.start_sample * 1000) / SAMPLE_RATE as u64;
+                                let end_ms = (job.end_sample * 1000) / SAMPLE_RATE as u64;
+                                bus.emit(json!({
+                                    "type": "transcript",
+                                    "text": clean,
+                                    "startMs": start_ms,
+                                    "endMs": end_ms,
+                                    "utteranceEnd": !job.forced,
+                                    "lowRms": job.low_rms,
+                                    "language": language
+                                }));
+                                on_segment(clean, !job.forced);
+                            }
+                        }
+                        Err(e) => {
+                            bus.emit(json!({ "type": "error", "message": e }));
+                        }
+                    }
+                    bus.emit(json!({ "type": "interim", "text": "" }));
+                    emit_vad("listening", &mut last_vad);
+                }
+            }
+
+            if let Ok(mut st) = status.lock() {
+                st.state = "idle".to_string();
+                st.vad_state = "listening".to_string();
+            }
+        });
+
+        match ready_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => {
+                self.pcm_tx = Some(pcm_tx);
+                self.cmd_tx = Some(cmd_tx);
+                self.stop_flag = Some(stop_flag);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let mut st = self.status.lock().unwrap();
+                st.state = "error".to_string();
+                st.last_error = Some(e.clone());
+                Err(e)
+            }
+            Err(_) => Err("STT worker startup timed out".to_string()),
+        }
+    }
+}

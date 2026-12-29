@@ -1,0 +1,238 @@
+use chrono::Local;
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tinyasr::{Event, Models, Options, Session, Word};
+
+use crate::config::DaemonConfig;
+
+const DEFAULT_BIAS_PHRASES: &[&str] = &[
+    "1 Peter",
+    "2 Peter",
+    "1 Corinthians",
+    "2 Corinthians",
+    "1 Thessalonians",
+    "2 Thessalonians",
+    "1 Timothy",
+    "2 Timothy",
+    "1 Chronicles",
+    "2 Chronicles",
+    "Deuteronomy",
+    "Ecclesiastes",
+    "Philippians",
+    "Colossians",
+    "Galatians",
+    "Ephesians",
+    "Habakkuk",
+    "Zephaniah",
+    "Zechariah",
+    "Malachi",
+    "Nehemiah",
+    "Leviticus",
+    "Lamentations",
+    "Revelation",
+    "Psalm",
+    "Proverbs",
+    "verse fifteen",
+    "verse fourteen",
+];
+
+pub fn join_words(words: &[Word]) -> String {
+    let mut out = String::new();
+    for w in words {
+        if w.text.is_empty() {
+            continue;
+        }
+        if w.text == "\n" || w.text == "\n\n" {
+            out.push(' ');
+            continue;
+        }
+        if !out.is_empty() && !w.join {
+            out.push(' ');
+        }
+        out.push_str(&w.text);
+    }
+    out.trim().to_string()
+}
+
+pub fn load_tinyasr_models(model_dir: &str, threads: usize) -> Result<Models, String> {
+    let dir = Path::new(model_dir);
+    let tzf = dir.join("en-ru-uk.tzf");
+    let vad = dir.join("silero_vad.onnx");
+    if !tzf.exists() {
+        return Err(format!("Missing TinyASR model file: {}", tzf.display()));
+    }
+    if !vad.exists() {
+        return Err(format!("Missing Silero VAD file: {}", vad.display()));
+    }
+    let mut models = Models::load_file(&tzf, &vad).map_err(|e| format!("TinyASR load error: {e}"))?;
+    models.set_threads(threads.clamp(1, 4));
+    Ok(models)
+}
+
+pub fn build_context_phrases(custom: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in custom.iter().take(8) {
+        let t = p.trim();
+        if t.len() >= 3 && t.len() <= 36 {
+            out.push(t.to_string());
+        }
+    }
+    for &p in DEFAULT_BIAS_PHRASES {
+        if out.len() >= 32 {
+            break;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+pub fn open_tinyasr_session<'m>(
+    models: &'m Models,
+    cfg: &DaemonConfig,
+) -> Result<Session<'m>, String> {
+    let mut s = Session::new(
+        models,
+        &cfg.language,
+        Options {
+            clock: None,
+            decode_rtf: 0.05,
+            beam: cfg.beam.clamp(1, 4),
+            low_cpu: true,
+        },
+    )?;
+    let phrases = build_context_phrases(&cfg.custom_keyterms);
+    let refs: Vec<&str> = phrases.iter().map(String::as_str).collect();
+    if !refs.is_empty() {
+        s.set_context_phrases(&refs, 1.35);
+    }
+    Ok(s)
+}
+
+/// Bounded in-RAM ring + daily append-only `.txt` log on disk (zero unbounded RAM growth).
+pub struct TranscriptLog {
+    words_ring: VecDeque<String>,
+    max_words: usize,
+    notes_dir: PathBuf,
+    pub partial: String,
+    pub total_words: usize,
+}
+
+impl TranscriptLog {
+    pub fn new(notes_dir: &str, max_words: usize) -> Self {
+        let dir = PathBuf::from(notes_dir);
+        let _ = fs::create_dir_all(&dir);
+        Self {
+            words_ring: VecDeque::with_capacity(max_words + 16),
+            max_words: max_words.max(30),
+            notes_dir: dir,
+            partial: String::new(),
+            total_words: 0,
+        }
+    }
+
+    pub fn push_final(&mut self, line: &str) {
+        let clean = line.trim();
+        if clean.is_empty() {
+            return;
+        }
+        for w in clean.split_whitespace() {
+            self.words_ring.push_back(w.to_string());
+            self.total_words += 1;
+            while self.words_ring.len() > self.max_words {
+                self.words_ring.pop_front();
+            }
+        }
+        self.partial.clear();
+
+        // Append straight to Documents\FreeShow\Notes\YYYY-MM-DD_Live_Transcript.txt
+        let stamp = Local::now().format("%Y-%m-%d").to_string();
+        let file = self.notes_dir.join(format!("{stamp}_Live_Transcript.txt"));
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(file) {
+            let _ = writeln!(f, "{clean}");
+        }
+    }
+
+    pub fn finalized_text(&self) -> String {
+        let mut s = String::new();
+        for (i, w) in self.words_ring.iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            s.push_str(w);
+        }
+        s
+    }
+
+    pub fn clear(&mut self) {
+        self.words_ring.clear();
+        self.partial.clear();
+        self.total_words = 0;
+    }
+}
+
+pub struct SessionHygiene {
+    created_at: Instant,
+    last_speech_at: Instant,
+}
+
+impl SessionHygiene {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            created_at: now,
+            last_speech_at: now,
+        }
+    }
+
+    pub fn mark_speech(&mut self) {
+        self.last_speech_at = Instant::now();
+    }
+
+    pub fn should_quiet_recycle(&self, has_open_partial: bool) -> bool {
+        !has_open_partial
+            && self.created_at.elapsed() > Duration::from_secs(180)
+            && self.last_speech_at.elapsed() > Duration::from_millis(3500)
+    }
+
+    pub fn reset(&mut self) {
+        let now = Instant::now();
+        self.created_at = now;
+        self.last_speech_at = now;
+    }
+}
+
+pub fn extract_text_events(events: &[Event]) -> (Vec<String>, Option<String>) {
+    let mut finals = Vec::new();
+    let mut partial = None;
+    for ev in events {
+        match ev {
+            Event::Commit(ws) if !ws.is_empty() => {
+                let t = join_words(ws);
+                if !t.is_empty() {
+                    finals.push(t);
+                }
+            }
+            Event::Partial { open, tail } => {
+                let a = join_words(open);
+                let b = join_words(tail);
+                let joined = match (a.is_empty(), b.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => a,
+                    (true, false) => b,
+                    (false, false) => format!("{a} {b}"),
+                };
+                if !joined.is_empty() {
+                    partial = Some(joined);
+                }
+            }
+            _ => {}
+        }
+    }
+    (finals, partial)
+}
+

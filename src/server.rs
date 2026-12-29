@@ -4,7 +4,7 @@
 use serde::Serialize;
 use serde_json::json;
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -98,37 +98,7 @@ fn json_resp(code: u16, body: String) -> Response<std::io::Cursor<Vec<u8>>> {
         .with_header(cors)
 }
 
-struct SseReader {
-    rx: std::sync::mpsc::Receiver<String>,
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl Read for SseReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.pos < self.buf.len() {
-            let n = (self.buf.len() - self.pos).min(out.len());
-            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-            self.pos += n;
-            return Ok(n);
-        }
-        match self.rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(msg) => {
-                self.buf = msg.into_bytes();
-                self.pos = 0;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                self.buf = b": ping\n\n".to_vec();
-                self.pos = 0;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
-        }
-        let n = self.buf.len().min(out.len());
-        out[..n].copy_from_slice(&self.buf[..n]);
-        self.pos = n;
-        Ok(n)
-    }
-}
+struct _SseUnused;
 
 pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
     let addr = format!("127.0.0.1:{}", cfg.daemon_port);
@@ -170,27 +140,42 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
         let method = req.method().clone();
         let url_path = req.url().split('?').next().unwrap_or("/").to_string();
 
-        // Spawn a dedicated thread for long-lived SSE streams so /stt/audio never blocks!
+        // Spawn a dedicated thread writing raw flushed SSE frames so events arrive in 0ms with zero buffering!
         if method == Method::Get && url_path == "/events" {
             let rx = event_bus.subscribe();
             let bus_init = json!({ "type": "hello", "version": env!("CARGO_PKG_VERSION") });
-            let reader = SseReader {
-                rx,
-                buf: format!("data: {bus_init}\n\n").into_bytes(),
-                pos: 0,
-            };
             thread::spawn(move || {
-                let ct = Header::from_bytes("Content-Type", "text/event-stream; charset=utf-8").unwrap();
-                let cc = Header::from_bytes("Cache-Control", "no-cache").unwrap();
-                let cors = Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap();
-                let resp = Response::new(
-                    tiny_http::StatusCode(200),
-                    vec![ct, cc, cors],
-                    reader,
-                    None,
-                    None,
+                let mut w = req.into_writer();
+                let headers = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: text/event-stream; charset=utf-8\r\n",
+                    "Cache-Control: no-cache\r\n",
+                    "Connection: close\r\n",
+                    "X-Accel-Buffering: no\r\n",
+                    "Access-Control-Allow-Origin: *\r\n\r\n"
                 );
-                let _ = req.respond(resp);
+                if w.write_all(headers.as_bytes()).is_err() {
+                    return;
+                }
+                let hello = format!("data: {bus_init}\n\n");
+                if w.write_all(hello.as_bytes()).is_err() || w.flush().is_err() {
+                    return;
+                }
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(10)) {
+                        Ok(msg) => {
+                            if w.write_all(msg.as_bytes()).is_err() || w.flush().is_err() {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if w.write_all(b": ping\n\n").is_err() || w.flush().is_err() {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
             });
             continue;
         }

@@ -279,9 +279,9 @@ impl SttManager {
             let _ = ready_tx.send(Ok(()));
 
             let max_seg = match model_id.as_str() {
-                "peel-listen-1" => (3.6 * SAMPLE_RATE as f32) as usize,
-                "kirinki-110m" => (4.5 * SAMPLE_RATE as f32) as usize,
-                _ => (4.2 * SAMPLE_RATE as f32) as usize,
+                "peel-listen-1" => (5.5 * SAMPLE_RATE as f32) as usize,
+                "kirinki-110m" => (5.0 * SAMPLE_RATE as f32) as usize,
+                _ => (4.5 * SAMPLE_RATE as f32) as usize,
             };
             let mut segmenter = LiveSegmenter::new(max_seg);
             let mut paused = false;

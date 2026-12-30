@@ -1,6 +1,7 @@
 mod audio;
 mod audio_pipeline;
 mod bible;
+mod brain;
 mod config;
 mod freeshow_api;
 mod models;
@@ -9,6 +10,7 @@ mod server;
 mod sherpa_ffi;
 mod stt;
 mod stt_manager;
+mod ws;
 
 use bible::{BibleIndex, ScriptureAction, ScriptureEngine};
 use config::DaemonConfig;

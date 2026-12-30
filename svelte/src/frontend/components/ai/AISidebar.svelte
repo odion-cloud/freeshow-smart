@@ -4,12 +4,10 @@
     import { SpeechToText } from "../../ai/stt/stt"
     import { Transcript } from "../../ai/stt/transcript"
     import { resetLiveSummaryNotesState } from "../../ai/notes/summaryNotes"
-    import { SuperSmartOperator } from "../../ai/operator/SuperSmartOperator"
     import { addAiActivityLog, ai, aiScene, aiSceneMeta, aiSttStatus, sttTempDisabled, sttTranscript } from "../../stores"
     import Icon from "../helpers/Icon.svelte"
 
     $: isEnabled = $ai.enabled
-    $: superSmartActive = Boolean($ai.enabled && $ai.superSmart)
     $: sttState = $aiSttStatus.state
     $: isListening = sttState === "listening"
     $: isPaused = sttState === "paused"
@@ -133,17 +131,6 @@
         <div class="header-content">
             <Icon id="ai" size={1.05} />
             <span class="view-title">Live Transcript</span>
-            <button
-                type="button"
-                class="super-smart-toggle"
-                class:active={superSmartActive}
-                disabled={!isEnabled}
-                on:click={() => SuperSmartOperator.toggle()}
-                title="Super Smart Operator: visibly operates Scripture, Shows, Lyrics & Notes in real time (100% local, Esc twice to take over)"
-            >
-                <span class="ss-dot"></span>
-                <span>Super Smart</span>
-            </button>
         </div>
     </header>
 
@@ -294,44 +281,6 @@
         min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
-    }
-
-    .super-smart-toggle {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        flex-shrink: 0;
-        padding: 4px 8px;
-        border-radius: 999px;
-        border: 1px solid var(--primary-lighter);
-        background: var(--primary-darker);
-        color: var(--text);
-        font-size: 0.72rem;
-        font-weight: 700;
-        cursor: pointer;
-        white-space: nowrap;
-        transition: transform 0.1s ease, border-color 0.15s ease, background 0.15s ease;
-    }
-    .super-smart-toggle:active:not(:disabled) {
-        transform: scale(0.96);
-    }
-    .super-smart-toggle:disabled {
-        opacity: 0.4;
-        cursor: not-allowed;
-    }
-    .super-smart-toggle.active {
-        border-color: var(--secondary);
-        background: rgba(240, 0, 140, 0.16);
-    }
-    .super-smart-toggle .ss-dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background: rgba(255, 255, 255, 0.35);
-    }
-    .super-smart-toggle.active .ss-dot {
-        background: #34c759;
-        box-shadow: 0 0 8px rgba(52, 199, 89, 0.8);
     }
 
     .scene-strip {

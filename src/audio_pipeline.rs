@@ -185,7 +185,7 @@ impl LiveSegmenter {
         Self {
             max_segment_samples,
             pre_roll_frames: 16,        // ~480ms pre-roll
-            trailing_silence_frames: 15, // ~450ms pause commits
+            trailing_silence_frames: 12, // ~360ms pause commits (snappier live end)
             min_speech_frames: 8,        // ~240ms min speech (rejects clicks)
             pending: Vec::new(),
             pre_roll: VecDeque::new(),
@@ -202,6 +202,14 @@ impl LiveSegmenter {
 
     pub fn is_speaking(&self) -> bool {
         self.speaking
+    }
+
+    pub fn current_audio(&self) -> &[f32] {
+        &self.current
+    }
+
+    pub fn current_duration_ms(&self) -> u64 {
+        (self.current.len() as u64 * 1000) / SAMPLE_RATE as u64
     }
 
     pub fn feed(&mut self, samples: &[f32]) -> Vec<SegmentedUtterance> {

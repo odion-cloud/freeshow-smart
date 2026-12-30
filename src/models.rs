@@ -141,6 +141,16 @@ const CURATED_MODELS: &[ModelSpec] = &[
         native_rust: false,
     },
     ModelSpec {
+        id: "brain-lfm25-350m",
+        name: "LiquidAI LFM2.5 350M Instruct (Recommended Fast Brain)",
+        group: "brain",
+        runtime: "brain",
+        note: "229 MB Q4_K_M GGUF — fast hybrid CPU/GPU JSON & outline brain",
+        rel_dir: "stt-models/brain-lfm25-350m",
+        required_files: &["model.gguf"],
+        native_rust: true,
+    },
+    ModelSpec {
         id: "brain-qwen25-05b",
         name: "Qwen 2.5 0.5B Instruct (Tiny Brain)",
         group: "brain",

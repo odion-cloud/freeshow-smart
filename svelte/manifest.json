@@ -1,5 +1,5 @@
 ﻿{
-    "version":  "1.1.0",
+    "version":  "1.2.0",
     "files":  [
                   {
                       "target":  "src/frontend/components/ai/AISidebar.svelte",
@@ -24,10 +24,6 @@
                   {
                       "target":  "src/frontend/components/drawer/info/AIInfo.svelte",
                       "source":  "svelte/src/frontend/components/drawer/info/AIInfo.svelte"
-                  },
-                  {
-                      "target":  "src/frontend/ai/components/SuperSmartOverlay.svelte",
-                      "source":  "svelte/src/frontend/ai/components/SuperSmartOverlay.svelte"
                   },
                   {
                       "target":  "src/frontend/ai/components/settings/SmartSettings.svelte",

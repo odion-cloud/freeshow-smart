@@ -29,6 +29,8 @@ pub struct DaemonConfig {
     pub beam: usize,
     /// Auto-project detected scriptures directly to FreeShow via REST API
     pub auto_present: bool,
+    /// Confidence gate matching FreeShow Settings ("ask", "highest", "high", "medium")
+    pub auto_present_mode: String,
     /// Spoken language code ("en", "ru", "uk")
     pub language: String,
     /// Preferred input microphone name (empty = system default)
@@ -37,6 +39,8 @@ pub struct DaemonConfig {
     pub cooldown_sec: u64,
     /// HTTP control panel port for the standalone Rust AI daemon
     pub daemon_port: u16,
+    /// Native WebSocket broadcast port for live companion/panel streaming
+    pub ws_port: u16,
     /// Max finalized words retained in RAM for live display (disk file keeps full sermon)
     pub transcript_ram_words: usize,
     /// Optional custom keyterms (pastor names, church terms) for TinyASR ContextGraph
@@ -90,10 +94,12 @@ impl Default for DaemonConfig {
             threads: 2,
             beam: 3,
             auto_present: true,
+            auto_present_mode: "high".to_string(),
             language: "en".to_string(),
             mic_device: String::new(),
             cooldown_sec: 15,
             daemon_port: 5520,
+            ws_port: 5521,
             transcript_ram_words: 120,
             custom_keyterms: Vec::new(),
         }
@@ -130,6 +136,12 @@ impl DaemonConfig {
         self.transcript_ram_words = self.transcript_ram_words.clamp(30, 500);
         if self.daemon_port == 0 {
             self.daemon_port = 5520;
+        }
+        if self.ws_port == 0 {
+            self.ws_port = 5521;
+        }
+        if !matches!(self.auto_present_mode.as_str(), "ask" | "highest" | "high" | "medium") {
+            self.auto_present_mode = "high".to_string();
         }
         if self.freeshow_rest_url.trim().is_empty() {
             self.freeshow_rest_url = "http://127.0.0.1:5506".to_string();

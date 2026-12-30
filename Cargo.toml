@@ -1,8 +1,8 @@
 [package]
 name = "freeshow-smart"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
-description = "Headless native Rust FreeShow Smart backend (Peel Listen 1, TinyASR, Kirinki-110M, Parakeet v2, Minko, Scripture Engine) + packaged Svelte Smart components"
+description = "Headless native Rust FreeShow Smart backend (Peel Listen 1, TinyASR, Kirinki-110M, Parakeet v2, Local Brain, Scripture Engine, WebSocket Hub) + packaged Svelte Smart components"
 
 [dependencies]
 tinyasr = { path = "crates/tinyasr" }
@@ -16,6 +16,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-23"] }
 realfft = "3"
 libloading = "0.9"
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 
 [profile.release]
 opt-level = 3

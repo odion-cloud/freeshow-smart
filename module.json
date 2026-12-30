@@ -1,11 +1,12 @@
 {
   "id": "freeshow-smart",
   "name": "FreeShow Smart",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "mode": "headless-rust",
   "repo": "odion-cloud/freeshow-smart",
   "releaseAsset": "freeshow-smart-win-x64.zip",
   "binary": "freeshow-smart.exe",
   "port": 5520,
+  "wsPort": 5521,
   "svelteManifest": "svelte/manifest.json"
 }

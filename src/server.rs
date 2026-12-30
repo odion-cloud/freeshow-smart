@@ -13,12 +13,15 @@ use tiny_http::{Header, Method, Response, Server};
 
 use crate::audio::list_input_devices;
 use crate::audio_pipeline::int16_le_to_f32;
-use crate::bible::{BibleIndex, DetectedScripture, ScriptureAction, ScriptureEngine};
+use crate::bible::{should_auto_present, BibleIndex, DetectedScripture, ScriptureAction, ScriptureEngine};
+use crate::brain::{BrainCompleteRequest, BrainManager};
 use crate::config::DaemonConfig;
 use crate::freeshow_api::FreeShowClient;
 use crate::models::{is_valid_model_id, scan_models};
+use crate::ort_models::detect_gpu_acceleration;
 use crate::stt::TranscriptLog;
 use crate::stt_manager::{StartSttRequest, SttManager};
+use crate::ws::WsHub;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusSnapshot {
@@ -32,6 +35,8 @@ pub struct StatusSnapshot {
     pub total_words: usize,
     pub ewma_rtf: f32,
     pub rss_mb: f32,
+    pub gpu_backend: String,
+    pub ws_port: u16,
     pub finalized: String,
     pub detections: Vec<DetectedScripture>,
     pub last_error: Option<String>,
@@ -45,6 +50,8 @@ pub struct SharedState {
     pub detections: VecDeque<DetectedScripture>,
     pub freeshow_connected: bool,
     pub stt: SttManager,
+    pub brain: BrainManager,
+    pub ws: Option<WsHub>,
 }
 
 #[cfg(windows)]
@@ -109,6 +116,9 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
     let init_connected = FreeShowClient::new(cfg.freeshow_rest_url.clone(), cfg.freeshow_auth_key.clone()).ping();
     let stt = SttManager::new(&cfg.active_model);
     let event_bus = stt.bus.clone();
+    let brain = BrainManager::new();
+    let ws = WsHub::start(cfg.ws_port).ok();
+    let active_ws_port = ws.as_ref().map(|h| h.port()).unwrap_or(0);
 
     let shared = Arc::new(Mutex::new(SharedState {
         config: cfg.clone(),
@@ -118,6 +128,8 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
         detections: VecDeque::new(),
         freeshow_connected: init_connected,
         stt,
+        brain,
+        ws,
     }));
 
     // Background heartbeat probing FreeShow REST API every 5s
@@ -134,7 +146,11 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
         }
     });
 
-    println!("FreeShow Smart headless backend v{} listening at http://{addr}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "FreeShow Smart headless backend v{} listening at http://{addr} (ws:{active_ws_port}, gpu:{})",
+        env!("CARGO_PKG_VERSION"),
+        detect_gpu_acceleration()
+    );
 
     for mut req in server.incoming_requests() {
         let method = req.method().clone();
@@ -211,7 +227,9 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                         "version": env!("CARGO_PKG_VERSION"),
                         "engine": ss.model,
                         "state": ss.state,
-                        "rss_mb": current_rss_mb()
+                        "rss_mb": current_rss_mb(),
+                        "ws_port": st.ws.as_ref().map(|h| h.port()).unwrap_or(0),
+                        "gpu_backend": detect_gpu_acceleration()
                     })
                     .to_string(),
                 )
@@ -230,6 +248,8 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                     total_words: st.log.total_words,
                     ewma_rtf: ss.ewma_rtf,
                     rss_mb: current_rss_mb(),
+                    gpu_backend: detect_gpu_acceleration().to_string(),
+                    ws_port: st.ws.as_ref().map(|h| h.port()).unwrap_or(0),
                     finalized: st.log.finalized_text(),
                     detections: st.detections.iter().cloned().collect(),
                     last_error: ss.last_error,
@@ -247,10 +267,33 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                 let cb_shared = shared.clone();
                 let on_seg = Arc::new(move |text: String, is_final: bool| {
                     let mut st = cb_shared.lock().unwrap();
-                    st.log.push_final(&text);
+                    if is_final {
+                        st.log.push_final(&text);
+                    }
+                    if let Some(ref ws) = st.ws {
+                        ws.broadcast("stt_transcript", json!({ "text": text, "isFinal": is_final }));
+                    }
                     let bible = st.bible.clone();
+                    let mode = st.config.auto_present_mode.clone();
                     let act = st.scripture_engine.process_text(&text, is_final, &bible);
                     if let Some(ScriptureAction::Present(d)) = act {
+                        let auto_present = st.config.auto_present && should_auto_present(d.confidence, &mode);
+                        let ev = json!({
+                            "type": "scripture",
+                            "reference": d.reference,
+                            "book": d.book,
+                            "chapter": d.chapter,
+                            "verse": d.verse,
+                            "endVerse": d.end_verse,
+                            "kind": d.kind,
+                            "confidence": d.confidence,
+                            "autoPresent": auto_present,
+                            "verseText": d.verse_text,
+                        });
+                        st.stt.bus.emit(ev.clone());
+                        if let Some(ref ws) = st.ws {
+                            ws.broadcast("ai_scripture", ev);
+                        }
                         st.detections.push_front(d);
                         while st.detections.len() > 25 {
                             st.detections.pop_back();
@@ -297,6 +340,41 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                 let st = shared.lock().unwrap();
                 json_resp(200, serde_json::to_string(&st.config).unwrap())
             }
+            (Method::Post, "/scripture/detect") => {
+                let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
+                let text = parsed.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                let is_final = parsed.get("isFinal").and_then(|x| x.as_bool()).unwrap_or(true);
+                let mut st = shared.lock().unwrap();
+                let bible = st.bible.clone();
+                let mode = st.config.auto_present_mode.clone();
+                match st.scripture_engine.process_text(text, is_final, &bible) {
+                    Some(ScriptureAction::Present(d)) => {
+                        let auto_present = should_auto_present(d.confidence, &mode);
+                        json_resp(200, json!({ "ok": true, "detected": d, "autoPresent": auto_present }).to_string())
+                    }
+                    Some(ScriptureAction::ClearSlide) => json_resp(200, r#"{"ok":true,"action":"clear"}"#.to_string()),
+                    None => json_resp(200, r#"{"ok":true,"detected":null}"#.to_string()),
+                }
+            }
+            (Method::Get, "/brain/status") => {
+                let brain = shared.lock().unwrap().brain.clone();
+                json_resp(200, serde_json::to_string(&brain.status()).unwrap())
+            }
+            (Method::Post, "/brain/stop") => {
+                let brain = shared.lock().unwrap().brain.clone();
+                brain.stop();
+                json_resp(200, r#"{"ok":true}"#.to_string())
+            }
+            (Method::Post, "/brain/complete") => {
+                let brain = shared.lock().unwrap().brain.clone();
+                match serde_json::from_str::<BrainCompleteRequest>(&body_str) {
+                    Ok(breq) => match brain.complete(breq) {
+                        Ok((text, model, gpu_layers)) => json_resp(200, json!({ "ok": true, "text": text, "model": model, "gpuLayers": gpu_layers }).to_string()),
+                        Err(e) => json_resp(503, json!({ "ok": false, "error": e }).to_string()),
+                    },
+                    Err(e) => json_resp(400, json!({ "ok": false, "error": e.to_string() }).to_string()),
+                }
+            }
             (Method::Post, "/config") => match serde_json::from_str::<serde_json::Value>(&body_str) {
                 Ok(patch) => {
                     let mut st = shared.lock().unwrap();
@@ -326,6 +404,9 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                     }
                     if let Some(v) = patch.get("auto_present").and_then(|x| x.as_bool()) {
                         st.config.auto_present = v;
+                    }
+                    if let Some(v) = patch.get("auto_present_mode").and_then(|x| x.as_str()) {
+                        st.config.auto_present_mode = v.to_string();
                     }
                     st.config.sanitize();
                     let _ = st.config.save();

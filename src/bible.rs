@@ -20,6 +20,16 @@ pub struct DetectedScripture {
 }
 
 #[derive(Debug, Clone)]
+pub struct BibleVerseEntry {
+    pub book_low: String,
+    pub book_disp: String,
+    pub chapter: u32,
+    pub verse: u32,
+    pub text: String,
+    pub token_len: u16,
+}
+
+#[derive(Debug, Clone)]
 pub struct BibleIndex {
     pub name: String,
     /// (canonical_book_lower, chapter) -> verse_count
@@ -30,11 +40,209 @@ pub struct BibleIndex {
     pub verse_texts: HashMap<(String, u32, u32), String>,
     /// Single-chapter books (e.g. Jude, Philemon, Obadiah, 2 John, 3 John)
     pub single_chapter_books: HashMap<String, String>,
+    /// Fast in-memory inverted index for Tier-2 content/quote matching
+    pub entries: Vec<BibleVerseEntry>,
+    pub inverted: HashMap<String, Vec<u32>>,
+    pub avg_len: f32,
 }
 
 const AMBIGUOUS_BARE_BOOKS: &[&str] = &["mark", "job", "acts", "numbers", "judges", "ruth"];
 
+const STOPWORDS: &[&str] = &[
+    "the", "and", "for", "that", "this", "with", "from", "into", "unto", "upon", "have", "has",
+    "had", "are", "was", "were", "will", "shall", "not", "but", "all", "our", "your", "his", "her",
+    "him", "she", "they", "them", "their", "you", "who", "whom", "which", "what", "when", "where",
+    "how", "why", "also", "then", "than", "there", "here", "one", "out", "can", "may", "did", "does",
+    "let", "now", "more", "some", "been", "very", "such", "even", "ever", "just", "over", "said",
+    "saying", "say", "god", "jesus", "christ", "yes", "amen", "because", "about", "like", "know",
+    "make", "take", "come", "give", "went", "came", "thereof", "therein", "ye", "thee", "thou", "thy",
+    "thine", "hath", "doth", "shalt", "wilt", "art",
+];
+
+fn normalize_quote_stem(word: &str) -> Option<String> {
+    let clean: String = word.chars().filter(|c| c.is_ascii_alphabetic()).collect::<String>().to_lowercase();
+    if clean.len() < 3 {
+        return None;
+    }
+    // High-signal biblical words kept even if short
+    let is_short_keep = matches!(clean.as_str(), "lord" | "soul" | "fear" | "hope" | "help" | "need" | "give" | "love" | "life" | "good" | "word" | "name");
+    if !is_short_keep && (clean.len() < 4 || STOPWORDS.contains(&clean.as_str())) {
+        return None;
+    }
+    // Light suffix stemming for accented ASR variants ("blessed"->"bless", "sustainer"->"sustain", "hearts"->"heart", "sanctified"->"sanctif")
+    let mut s = clean;
+    for suf in ["eth", "est", "ing", "ers", "er", "ed", "es", "s"] {
+        if s.len() > suf.len() + 3 && s.ends_with(suf) {
+            s.truncate(s.len() - suf.len());
+            break;
+        }
+    }
+    Some(s)
+}
+
+fn quote_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .filter_map(normalize_quote_stem)
+        .collect()
+}
+
+/// Evaluates whether a detected scripture meets the user's Auto-Present Confidence setting.
+pub fn should_auto_present(confidence: u8, mode: &str) -> bool {
+    match mode {
+        "ask" => false,
+        "highest" => confidence > 95,
+        "high" => confidence > 75,
+        "medium" => confidence > 50,
+        _ => confidence > 75,
+    }
+}
+
 impl BibleIndex {
+    fn rebuild_search_index(&mut self) {
+        self.entries.clear();
+        self.inverted.clear();
+        let mut total_len = 0usize;
+        for ((book_low, ch, v), txt) in &self.verse_texts {
+            let book_disp = self
+                .canonical_names
+                .get(book_low)
+                .cloned()
+                .unwrap_or_else(|| book_low.clone());
+            let toks = quote_tokens(txt);
+            if toks.is_empty() {
+                continue;
+            }
+            let id = self.entries.len() as u32;
+            total_len += toks.len();
+            let mut seen = std::collections::HashSet::new();
+            for t in toks {
+                if seen.insert(t.clone()) {
+                    self.inverted.entry(t).or_default().push(id);
+                }
+            }
+            self.entries.push(BibleVerseEntry {
+                book_low: book_low.clone(),
+                book_disp,
+                chapter: *ch,
+                verse: *v,
+                text: txt.clone(),
+                token_len: seen.len().min(u16::MAX as usize) as u16,
+            });
+        }
+        self.avg_len = if self.entries.is_empty() {
+            10.0
+        } else {
+            total_len as f32 / self.entries.len() as f32
+        };
+    }
+
+    /// Fast BM25-inspired content quote matcher for paraphrased or un-cited scripture readings.
+    pub fn search_quote(&self, raw_text: &str, active_book: Option<&str>) -> Option<DetectedScripture> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let toks = quote_tokens(raw_text);
+        if toks.len() < 3 {
+            return None;
+        }
+        let mut unique_q = Vec::new();
+        let mut q_seen = std::collections::HashSet::new();
+        for t in &toks {
+            if q_seen.insert(t.clone()) {
+                unique_q.push(t.clone());
+            }
+        }
+        if unique_q.len() < 3 {
+            return None;
+        }
+
+        let n_docs = self.entries.len() as f32;
+        let mut scores: HashMap<u32, (f32, usize)> = HashMap::new();
+        let mut total_idf = 0.0f32;
+
+        for q in &unique_q {
+            let Some(postings) = self.inverted.get(q) else {
+                continue;
+            };
+            let df = postings.len() as f32;
+            // Skip ultra-common words present in >20% of the Bible
+            if df > n_docs * 0.22 && n_docs > 500.0 {
+                continue;
+            }
+            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.5);
+            total_idf += idf;
+            for &doc_id in postings {
+                let entry = scores.entry(doc_id).or_insert((0.0, 0));
+                entry.0 += idf;
+                entry.1 += 1;
+            }
+        }
+        if scores.is_empty() || total_idf < 2.0 {
+            return None;
+        }
+
+        let q_lower = raw_text.to_lowercase();
+        let mut best: Option<(f32, u32, usize)> = None;
+        for (doc_id, (raw_score, hit_count)) in scores {
+            if hit_count < 3 {
+                continue;
+            }
+            let e = &self.entries[doc_id as usize];
+            let norm_denom = 1.0 + 0.45 * ((e.token_len as f32 / self.avg_len.max(1.0)) - 1.0);
+            let mut s = raw_score / norm_denom.max(0.75);
+            let coverage = hit_count as f32 / (e.token_len.max(3) as f32);
+            s *= 0.65 + 0.55 * coverage.min(1.0);
+            // Small boost if continuing inside active book
+            if active_book.map(|b| b == e.book_low).unwrap_or(false) {
+                s *= 1.15;
+            }
+            // Bigram phrase bonus
+            let v_low = e.text.to_lowercase();
+            let q_words: Vec<&str> = q_lower.split_whitespace().collect();
+            let mut bg_hits = 0usize;
+            for w in q_words.windows(2) {
+                if w[0].len() >= 3 && w[1].len() >= 3 {
+                    let pair = format!("{} {}", w[0], w[1]);
+                    if v_low.contains(&pair) {
+                        bg_hits += 1;
+                    }
+                }
+            }
+            if bg_hits > 0 {
+                s *= 1.0 + (bg_hits.min(4) as f32) * 0.14;
+            }
+            if best.map(|(bs, _, _)| s > bs).unwrap_or(true) {
+                best = Some((s, doc_id, hit_count));
+            }
+        }
+
+        let (best_score, doc_id, hit_count) = best?;
+        let e = &self.entries[doc_id as usize];
+        let v_coverage = hit_count as f32 / (e.token_len.max(3) as f32);
+        let q_coverage = hit_count as f32 / (unique_q.len().max(3) as f32);
+        let ratio = (best_score / total_idf.max(1.0)).min(1.4);
+
+        // Require genuinely strong lexical evidence so ordinary preaching never misfires
+        if hit_count < 3 || (v_coverage < 0.38 && q_coverage < 0.45 && hit_count < 4) {
+            return None;
+        }
+        let conf_f = 52.0 + ratio * 28.0 + (v_coverage.min(0.8) * 16.0) + ((hit_count.min(6) as f32 - 3.0) * 3.0);
+        let confidence = conf_f.round().clamp(55.0, 94.0) as u8;
+        if confidence < 68 {
+            return None;
+        }
+
+        Some(DetectedScripture {
+            reference: format!("{} {}:{}", e.book_disp, e.chapter, e.verse),
+            book: e.book_disp.clone(),
+            chapter: e.chapter,
+            verse: e.verse,
+            end_verse: None,
+            kind: "quote_match".to_string(),
+            confidence,
+            verse_text: e.text.clone(),
+        })
+    }
     pub fn list_fsb_files(dir: &str) -> Vec<String> {
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
@@ -142,16 +350,21 @@ impl BibleIndex {
             }
         }
 
-        Ok(Self {
+        let mut idx = Self {
             name,
             chapters,
             canonical_names,
             verse_texts,
             single_chapter_books,
-        })
+            entries: Vec::new(),
+            inverted: HashMap::new(),
+            avg_len: 10.0,
+        };
+        idx.rebuild_search_index();
+        Ok(idx)
     }
 
-    /// Minimal built-in KJV bounds index for unit tests / fallback if .fsb is missing.
+    /// Minimal built-in KJV bounds + core quote texts for unit tests / fallback if .fsb is missing.
     pub fn fallback_basic() -> Self {
         let mut idx = Self {
             name: "Built-in Bounds".to_string(),
@@ -159,10 +372,18 @@ impl BibleIndex {
             canonical_names: HashMap::new(),
             verse_texts: HashMap::new(),
             single_chapter_books: HashMap::new(),
+            entries: Vec::new(),
+            inverted: HashMap::new(),
+            avg_len: 10.0,
         };
         let entries: &[(&str, u32, u32)] = &[
             ("Psalm", 103, 22),
+            ("Psalm", 119, 176),
+            ("Psalm", 121, 8),
+            ("Psalm", 139, 24),
             ("Psalm", 68, 35),
+            ("Psalm", 55, 22),
+            ("Psalm", 46, 11),
             ("Psalm", 23, 6),
             ("Psalm", 92, 15),
             ("1 Peter", 3, 22),
@@ -174,6 +395,10 @@ impl BibleIndex {
             ("Job", 1, 22),
             ("Jude", 1, 25),
             ("Philemon", 1, 25),
+            ("Colossians", 1, 29),
+            ("Habakkuk", 2, 20),
+            ("Deuteronomy", 28, 68),
+            ("Proverbs", 4, 27),
         ];
         for &(book, ch, vc) in entries {
             let low = book.to_lowercase();
@@ -186,6 +411,18 @@ impl BibleIndex {
                 idx.single_chapter_books.insert(low, book.to_string());
             }
         }
+        let sample_verses: &[(&str, u32, u32, &str)] = &[
+            ("psalm", 103, 1, "Bless the LORD, O my soul: and all that is within me, bless his holy name."),
+            ("psalm", 46, 1, "God is our refuge and strength, a very present help in trouble."),
+            ("psalm", 55, 22, "Cast thy burden upon the LORD, and he shall sustain thee: he shall never suffer the righteous to be moved."),
+            ("1 peter", 3, 15, "But sanctify the Lord God in your hearts: and be ready always to give an answer to every man that asketh you a reason of the hope that is in you with meekness and fear."),
+            ("psalm", 23, 1, "The LORD is my shepherd; I shall not want."),
+            ("john", 3, 16, "For God so loved the world, that he gave his only begotten Son, that whosoever believeth in him should not perish, but have everlasting life."),
+        ];
+        for &(b, c, v, txt) in sample_verses {
+            idx.verse_texts.insert((b.to_string(), c, v), txt.to_string());
+        }
+        idx.rebuild_search_index();
         idx
     }
 
@@ -276,23 +513,98 @@ pub fn normalize_for_scripture(raw: &str) -> String {
         })
         .into_owned();
 
-    // 2. Book ordinal prefixes ("First Peter" -> "1 Peter", "2nd Corinthians" -> "2 Corinthians")
+    // 2. Book ordinal prefixes & phonetic aliases across all 66 books
     let ords = RE_ORDINALS.get_or_init(|| {
         vec![
             (Regex::new(r"(?i)\b(?:first|1st|one)\s+(peter|corinthians|thessalonians|timothy|john|samuel|kings|chronicles)\b").unwrap(), "1 $1"),
             (Regex::new(r"(?i)\b(?:second|2nd|two)\s+(peter|corinthians|thessalonians|timothy|john|samuel|kings|chronicles)\b").unwrap(), "2 $1"),
             (Regex::new(r"(?i)\b(?:third|3rd|three)\s+(john)\b").unwrap(), "3 $1"),
             (Regex::new(r"(?i)\bpsalms\b").unwrap(), "Psalm"),
-            (Regex::new(r"(?i)\b(?:have\s+a\s+cu[pk]|ha\s+back\s+up|half\s+a\s+cook)\b").unwrap(), "Habakkuk"),
-            (Regex::new(r"(?i)\b(?:do\s+the\s+run\s+on\s+me|duty\s+on\s+me)\b").unwrap(), "Deuteronomy"),
-            (Regex::new(r"(?i)\b(?:colosians|colossian)\b").unwrap(), "Colossians"),
+            (Regex::new(r"(?i)\b(?:sarm|salm|palm|psalm's)\b").unwrap(), "Psalm"),
+            (Regex::new(r"(?i)\b(?:have\s+a\s+cu[pk]|ha\s+back\s+up|half\s+a\s+cook|habakuk)\b").unwrap(), "Habakkuk"),
+            (Regex::new(r"(?i)\b(?:do\s+the\s+run\s+on\s+me|duty\s+on\s+me|deuteronimy)\b").unwrap(), "Deuteronomy"),
+            (Regex::new(r"(?i)\b(?:colosians|colossian|colosian)\b").unwrap(), "Colossians"),
+            (Regex::new(r"(?i)\b(?:galatian|galations)\b").unwrap(), "Galatians"),
+            (Regex::new(r"(?i)\b(?:ephesian|ephesians)\b").unwrap(), "Ephesians"),
+            (Regex::new(r"(?i)\b(?:philipian|phillipians|philipians)\b").unwrap(), "Philippians"),
+            (Regex::new(r"(?i)\b(?:thessalonian|tesalonians|thesalonians)\b").unwrap(), "Thessalonians"),
+            (Regex::new(r"(?i)\b(?:corinthian|corintians)\b").unwrap(), "Corinthians"),
+            (Regex::new(r"(?i)\b(?:ecclesiastis|eclesiastes)\b").unwrap(), "Ecclesiastes"),
+            (Regex::new(r"(?i)\b(?:leviticus|leviticos)\b").unwrap(), "Leviticus"),
+            (Regex::new(r"(?i)\b(?:filemon|phileman)\b").unwrap(), "Philemon"),
+            (Regex::new(r"(?i)\brevelations\b").unwrap(), "Revelation"),
         ]
     });
     for (re, rep) in ords {
         s = re.replace_all(&s, *rep).into_owned();
     }
 
-    // 3. Chapter / verse homophones ("ver 15", "vest 10", "chap 3")
+    // 2b. Spoken "oh"/"o"/"zero" 3-digit hundreds ("1 O 3" -> "103", "one oh three" -> "103", "one zero five" -> "105")
+    static RE_OH_HUNDRED: OnceLock<Regex> = OnceLock::new();
+    let re_oh = RE_OH_HUNDRED.get_or_init(|| {
+        Regex::new(r"(?i)\b(one|1)\s+(?:oh|o|zero|0)\s+(one|two|three|four|five|six|seven|eight|nine|[1-9])\b").unwrap()
+    });
+    s = re_oh
+        .replace_all(&s, |caps: &regex::Captures| {
+            let n = caps[2].parse::<u32>().ok().or_else(|| word_to_num(&caps[2].to_lowercase())).unwrap_or(0);
+            format!("{}", 100 + n)
+        })
+        .into_owned();
+
+    // 2c. Contextual "some/sam <number> <verse/ver/was/were/v>" -> "Psalm <number> verse"
+    static RE_SOME_PSALM: OnceLock<Regex> = OnceLock::new();
+    let re_some_ps = RE_SOME_PSALM.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:some|sam)\s+(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty)([\s,.:]+(?:verse|ver|ves|vs\.?|was|were|v\.?\s|\d))").unwrap()
+    });
+    s = re_some_ps.replace_all(&s, "Psalm $1$2").into_owned();
+
+    // 2d. Spoken 100-150 without "hundred" after Psalm/chapter ("Psalm one nineteen" -> "Psalm 119", "Psalm one twenty one" -> "Psalm 121")
+    static RE_IMPLICIT_HUNDRED: OnceLock<Regex> = OnceLock::new();
+    let re_imp_hun = RE_IMPLICIT_HUNDRED.get_or_init(|| {
+        Regex::new(r"(?i)\b(psalm|chapter)\s+(one|1)\s+(twenty|thirty|forty|fifty)(?:[-\s]+(one|two|three|four|five|six|seven|eight|nine|[1-9]))?\b").unwrap()
+    });
+    s = re_imp_hun
+        .replace_all(&s, |caps: &regex::Captures| {
+            let kw = &caps[1];
+            let dec = word_to_num(&caps[3].to_lowercase()).unwrap_or(0);
+            let unit = caps.get(4).and_then(|m| m.as_str().parse::<u32>().ok().or_else(|| word_to_num(&m.as_str().to_lowercase()))).unwrap_or(0);
+            format!("{kw} {}", 100 + dec + unit)
+        })
+        .into_owned();
+
+    static RE_IMPLICIT_TEEN_HUNDRED: OnceLock<Regex> = OnceLock::new();
+    let re_imp_teen = RE_IMPLICIT_TEEN_HUNDRED.get_or_init(|| {
+        Regex::new(r"(?i)\b(psalm|chapter)\s+(one|1)\s+(ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|\d{2})\b").unwrap()
+    });
+    s = re_imp_teen
+        .replace_all(&s, |caps: &regex::Captures| {
+            let kw = &caps[1];
+            let n = caps[3].parse::<u32>().ok().or_else(|| word_to_num(&caps[3].to_lowercase())).unwrap_or(0);
+            format!("{kw} {}", 100 + n)
+        })
+        .into_owned();
+
+    // 2e. Decade+zero digit speech ("two zero" -> "20", "three zero" -> "30") in scripture context
+    static RE_DEC_ZERO: OnceLock<Regex> = OnceLock::new();
+    let re_dz = RE_DEC_ZERO.get_or_init(|| {
+        Regex::new(r"(?i)\b(chapter|verse|psalm)\s+(one|two|three|four|five|six|seven|eight|nine)\s+(?:zero|oh|o|0)\b").unwrap()
+    });
+    s = re_dz
+        .replace_all(&s, |caps: &regex::Captures| {
+            let kw = &caps[1];
+            let d = word_to_num(&caps[2].to_lowercase()).unwrap_or(0);
+            format!("{kw} {}", d * 10)
+        })
+        .into_owned();
+
+    // 2f. Phonetic "provides <ch> <v>" -> "Proverbs <ch> <v>"
+    static RE_PROVIDES_PROV: OnceLock<Regex> = OnceLock::new();
+    let re_prov = RE_PROVIDES_PROV.get_or_init(|| {
+        Regex::new(r"(?i)\bprovides(\s+(?:chapter\s+)?\d)").unwrap()
+    });
+    s = re_prov.replace_all(&s, "Proverbs$1").into_owned();
+
+    // 3. Chapter / verse homophones ("ver 15", "vest 10", "chap 3", "103 was 1")
     let re_ch = RE_CHAP_HOMO.get_or_init(|| {
         Regex::new(r"(?i)\b(?:chap|ch\.?|shapter|shopter|chopter|shouta|shouter)\s+(\d|one|two|three|four|five|six|seven|eight|nine|ten)").unwrap()
     });
@@ -302,6 +614,13 @@ pub fn normalize_for_scripture(raw: &str) -> String {
         Regex::new(r"(?i)\b(?:ver|ves|vs\.?|vest|vast|furs|worse)\s+(\d|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)").unwrap()
     });
     s = re_vh.replace_all(&s, "verse $1").into_owned();
+
+    // 3b. Recover "was/were/worth/first/for" strictly BETWEEN chapter number and verse number ("Psalm 103 was 1" -> "Psalm 103 verse 1")
+    static RE_BETWEEN_NUM_VERSE: OnceLock<Regex> = OnceLock::new();
+    let re_bnv = RE_BETWEEN_NUM_VERSE.get_or_init(|| {
+        Regex::new(r"(?i)\b([A-Za-z]{3,}\s+\d{1,3})\s+(?:was|were|worth|first|for)\s+(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty)\b").unwrap()
+    });
+    s = re_bnv.replace_all(&s, "$1 verse $2").into_owned();
 
     // 4. Drop filler "for" before a >=10 number ("verse for fifteen" -> "verse fifteen")
     let re_ff = RE_FILLER_FOR.get_or_init(|| {
@@ -560,67 +879,90 @@ impl ScriptureEngine {
         }
 
         // 3. Relative navigation ("next verse", "previous verse", "verse 19")
-        if let (Some((book_low, book_disp)), Some(ch), Some(cur_v)) = (self.active_book.clone(), self.active_chapter, self.active_verse) {
-            let vc = bible.get_verse_count(&book_low, ch).unwrap_or(0);
-            if RE_NEXT_VERSE
-                .get_or_init(|| Regex::new(r"(?i)\b(?:next\s+verse|keep\s+reading|read\s+on|continue\s+reading)\b").unwrap())
-                .is_match(&norm)
-                && cur_v < vc
-            {
-                let nv = cur_v + 1;
-                let ref_str = format!("{book_disp} {ch}:{nv}");
-                self.active_verse = Some(nv);
-                self.cooldowns.insert(ref_str.clone(), Instant::now());
-                return Some(ScriptureAction::Present(DetectedScripture {
-                    reference: ref_str,
-                    book: book_disp,
-                    chapter: ch,
-                    verse: nv,
-                    end_verse: None,
-                    kind: "next_verse".to_string(),
-                    confidence: 95,
-                    verse_text: bible.get_verse_text(&book_low, ch, nv),
-                }));
-            }
-            if RE_PREV_VERSE
-                .get_or_init(|| Regex::new(r"(?i)\b(?:previous\s+verse|go\s+back|back\s+up)\b").unwrap())
-                .is_match(&norm)
-                && cur_v > 1
-            {
-                let pv = cur_v - 1;
-                let ref_str = format!("{book_disp} {ch}:{pv}");
-                self.active_verse = Some(pv);
-                self.cooldowns.insert(ref_str.clone(), Instant::now());
-                return Some(ScriptureAction::Present(DetectedScripture {
-                    reference: ref_str,
-                    book: book_disp,
-                    chapter: ch,
-                    verse: pv,
-                    end_verse: None,
-                    kind: "prev_verse".to_string(),
-                    confidence: 95,
-                    verse_text: bible.get_verse_text(&book_low, ch, pv),
-                }));
-            }
-            let re_rv = RE_REL_VERSE.get_or_init(|| Regex::new(r"(?i)\bverse\s+(\d{1,3})\b").unwrap());
-            if let Some(caps) = re_rv.captures_iter(&norm).last() {
-                let tv: u32 = caps[1].parse().unwrap_or(0);
-                if tv >= 1 && tv <= vc && tv != cur_v {
-                    let ref_str = format!("{book_disp} {ch}:{tv}");
-                    self.active_verse = Some(tv);
-                    if !self.is_cooling_down(&ref_str) {
-                        return Some(ScriptureAction::Present(DetectedScripture {
-                            reference: ref_str,
-                            book: book_disp,
-                            chapter: ch,
-                            verse: tv,
-                            end_verse: None,
-                            kind: "goto_verse".to_string(),
-                            confidence: 94,
-                            verse_text: bible.get_verse_text(&book_low, ch, tv),
-                        }));
+        // Veto relative drift onto the OLD active book whenever ANY other book is mentioned in the utterance!
+        let mentions_other_book = self.active_book.as_ref().map(|(active_low, _)| {
+            let re_any_book = Regex::new(r"(?i)\b(?:[1-3]\s+)?([A-Za-z]+)(?:\s+(?:chapter|\d{1,3}))?\b").unwrap();
+            for caps in re_any_book.captures_iter(&norm) {
+                let tok = caps[0].trim();
+                let word = caps[1].trim().to_lowercase();
+                if AMBIGUOUS_BARE_BOOKS.contains(&word.as_str()) {
+                    // Only treat ambiguous nouns as books if followed by chapter or digits
+                    if !tok.contains(' ') {
+                        continue;
                     }
-                    return None;
+                }
+                if let Some((bl, _)) = bible.resolve_book(tok).or_else(|| bible.resolve_book(&word)) {
+                    if &bl != active_low {
+                        return true;
+                    }
+                }
+            }
+            false
+        }).unwrap_or(false);
+
+        if !mentions_other_book {
+            if let (Some((book_low, book_disp)), Some(ch), Some(cur_v)) = (self.active_book.clone(), self.active_chapter, self.active_verse) {
+                let vc = bible.get_verse_count(&book_low, ch).unwrap_or(0);
+                if RE_NEXT_VERSE
+                    .get_or_init(|| Regex::new(r"(?i)\b(?:next\s+verse|keep\s+reading|read\s+on|continue\s+reading)\b").unwrap())
+                    .is_match(&norm)
+                    && cur_v < vc
+                {
+                    let nv = cur_v + 1;
+                    let ref_str = format!("{book_disp} {ch}:{nv}");
+                    self.active_verse = Some(nv);
+                    self.cooldowns.insert(ref_str.clone(), Instant::now());
+                    return Some(ScriptureAction::Present(DetectedScripture {
+                        reference: ref_str,
+                        book: book_disp,
+                        chapter: ch,
+                        verse: nv,
+                        end_verse: None,
+                        kind: "next_verse".to_string(),
+                        confidence: 95,
+                        verse_text: bible.get_verse_text(&book_low, ch, nv),
+                    }));
+                }
+                if RE_PREV_VERSE
+                    .get_or_init(|| Regex::new(r"(?i)\b(?:previous\s+verse|go\s+back|back\s+up)\b").unwrap())
+                    .is_match(&norm)
+                    && cur_v > 1
+                {
+                    let pv = cur_v - 1;
+                    let ref_str = format!("{book_disp} {ch}:{pv}");
+                    self.active_verse = Some(pv);
+                    self.cooldowns.insert(ref_str.clone(), Instant::now());
+                    return Some(ScriptureAction::Present(DetectedScripture {
+                        reference: ref_str,
+                        book: book_disp,
+                        chapter: ch,
+                        verse: pv,
+                        end_verse: None,
+                        kind: "prev_verse".to_string(),
+                        confidence: 95,
+                        verse_text: bible.get_verse_text(&book_low, ch, pv),
+                    }));
+                }
+                let re_rv = RE_REL_VERSE.get_or_init(|| Regex::new(r"(?i)\bverse\s+(\d{1,3})\b").unwrap());
+                if let Some(caps) = re_rv.captures_iter(&norm).last() {
+                    let tv: u32 = caps[1].parse().unwrap_or(0);
+                    if tv >= 1 && tv <= vc && tv != cur_v {
+                        let ref_str = format!("{book_disp} {ch}:{tv}");
+                        self.active_verse = Some(tv);
+                        if !self.is_cooling_down(&ref_str) {
+                            return Some(ScriptureAction::Present(DetectedScripture {
+                                reference: ref_str,
+                                book: book_disp,
+                                chapter: ch,
+                                verse: tv,
+                                end_verse: None,
+                                kind: "goto_verse".to_string(),
+                                confidence: 94,
+                                verse_text: bible.get_verse_text(&book_low, ch, tv),
+                            }));
+                        }
+                        return None;
+                    }
                 }
             }
         }
@@ -651,6 +993,20 @@ impl ScriptureEngine {
                             }));
                         }
                     }
+                }
+            }
+        }
+
+        // 5. Tier-2 BM25 content quote matcher (only on final utterances when explicit/relative rules found nothing)
+        if is_final {
+            let active_low = self.active_book.as_ref().map(|(b, _)| b.as_str());
+            if let Some(q_match) = bible.search_quote(trimmed, active_low) {
+                let book_low = q_match.book.to_lowercase();
+                self.active_book = Some((book_low, q_match.book.clone()));
+                self.active_chapter = Some(q_match.chapter);
+                self.active_verse = Some(q_match.verse);
+                if !self.is_cooling_down(&q_match.reference) {
+                    return Some(ScriptureAction::Present(q_match));
                 }
             }
         }
@@ -723,5 +1079,53 @@ mod tests {
             Some(ScriptureAction::Present(d)) => assert_eq!(d.reference, "1 Peter 3:15"),
             _ => panic!("expected stitched 1 Peter 3:15"),
         }
+    }
+
+    #[test]
+    fn handles_real_user_transcripts_across_tinyasr_peel_and_kirinki() {
+        let bible = BibleIndex::fallback_basic();
+
+        // TinyASR: "Psalm 1 O 3 ver 1"
+        let mut e1 = ScriptureEngine::new(1);
+        match e1.process_text("Why are we giving thanks to God as a church? Psalm 1 O 3 ver 1.", true, &bible) {
+            Some(ScriptureAction::Present(d)) => assert_eq!(d.reference, "Psalm 103:1"),
+            _ => panic!("TinyASR Psalm 1 O 3 ver 1 failed"),
+        }
+
+        // Peel after 1 Peter 3:15 — must NOT drift to 1 Peter 3:16 or 1 Peter 3:1
+        let mut e2 = ScriptureEngine::new(1);
+        let _ = e2.process_text("1 Peter 3:15. But sanctify the Lord God in your heart", true, &bible);
+        match e2.process_text("Giving thanks to God as a church. Psalm one oh three, verse one. Bless the Lord who my soul.", true, &bible) {
+            Some(ScriptureAction::Present(d)) => assert_eq!(d.reference, "Psalm 103:1"),
+            _ => panic!("Peel Psalm one oh three, verse one failed"),
+        }
+
+        // Kirinki: "Some one oh three was one. Blessed and Lord who my soul"
+        let mut e3 = ScriptureEngine::new(1);
+        let _ = e3.process_text("1 Peter 3:15.", true, &bible);
+        match e3.process_text("Why are we giving thanks to God as a church, Some one oh three was one. Blessed and Lord who my soul", true, &bible) {
+            Some(ScriptureAction::Present(d)) => assert_eq!(d.reference, "Psalm 103:1"),
+            _ => panic!("Kirinki Some one oh three was one failed"),
+        }
+
+        // General 100+ chapter without "hundred"
+        let mut e4 = ScriptureEngine::new(1);
+        match e4.process_text("Turn to Psalm one nineteen verse 11", true, &bible) {
+            Some(ScriptureAction::Present(d)) => assert_eq!(d.reference, "Psalm 119:11"),
+            _ => panic!("Psalm 119:11 failed"),
+        }
+
+        // BM25 quote matching without explicit reference
+        let mut e5 = ScriptureEngine::new(1);
+        match e5.process_text("Thank you for being our present help in trouble", true, &bible) {
+            Some(ScriptureAction::Present(d)) => assert_eq!(d.reference, "Psalm 46:1"),
+            _ => panic!("BM25 quote match Psalm 46:1 failed"),
+        }
+
+        assert!(should_auto_present(98, "highest"));
+        assert!(!should_auto_present(85, "highest"));
+        assert!(should_auto_present(85, "high"));
+        assert!(!should_auto_present(85, "ask"));
+        assert!(should_auto_present(65, "medium"));
     }
 }

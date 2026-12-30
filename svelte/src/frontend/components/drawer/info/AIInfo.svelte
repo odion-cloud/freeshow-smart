@@ -2,6 +2,7 @@
     import { onMount } from "svelte"
     import { fade } from "svelte/transition"
     import { AiManager } from "../../../ai/manager/AiManager"
+    import { SuperSmartOperator, superSmartState } from "../../../ai/operator/SuperSmartOperator"
     import { audioLevelStore, resolveSttVariant, SpeechToText } from "../../../ai/stt/stt"
     import { resolveAudioCaptureSources, SttTelemetry } from "../../../ai/stt/sttTelemetry"
     import { PastorVoiceLock } from "../../../ai/stt/voiceLock"
@@ -98,6 +99,21 @@
 
     function updateStayOnPage(value: boolean) {
         ai.update((a) => ({ ...a, navigateOnScripture: !value }))
+    }
+
+    const superSmartModeOptions = [
+        { value: "guide", label: "Guide Only (Read-Only)" },
+        { value: "assist", label: "Approval Mode (1-Click)" },
+        { value: "autonomous", label: "Autonomous Live" }
+    ]
+
+    function updateSuperSmart(enabled: boolean) {
+        SuperSmartOperator.toggle(enabled)
+    }
+
+    function updateSuperSmartMode(value: string) {
+        const next = value === "guide" || value === "assist" ? value : "autonomous"
+        ai.update((a) => ({ ...a, superSmartMode: next }))
     }
 
     function openSmartSettings() {
@@ -225,6 +241,44 @@
             <MaterialToggleSwitch label="Detect Sermon Points" checked={detectPoints} on:change={(e) => updateDetectPoints(e.detail)} />
             <MaterialToggleSwitch label="Stay on Current Page" checked={stayOnPage} on:change={(e) => updateStayOnPage(e.detail)} />
         </section>
+
+        <!-- Super Smart Operator (divemakeup-inspired 3-tier controls) -->
+        <section class="operator-strip" class:locked={!isEnabled}>
+            <MaterialToggleSwitch label="Super Smart Operator" checked={Boolean($ai.superSmart)} on:change={(e) => updateSuperSmart(e.detail)} />
+            {#if $ai.superSmart}
+                <MaterialDropdown
+                    label="Control Mode"
+                    options={superSmartModeOptions}
+                    value={$ai.superSmartMode === "guide" || $ai.superSmartMode === "assist" ? $ai.superSmartMode : "autonomous"}
+                    on:change={(e) => updateSuperSmartMode(e.detail)}
+                />
+                {#if $superSmartState.pendingAction}
+                    <div class="operator-pending">
+                        <span class="pending-text">{$superSmartState.pendingAction.title}</span>
+                        <div class="operator-btns">
+                            <MaterialButton variant="contained" style="border-radius: 0; min-height: 36px;" on:click={() => SuperSmartOperator.approvePending()}>Approve</MaterialButton>
+                            <MaterialButton variant="outlined" style="border-radius: 0; min-height: 36px;" on:click={() => SuperSmartOperator.clearPending()}>Dismiss</MaterialButton>
+                        </div>
+                    </div>
+                {/if}
+                {#if $superSmartState.activeAction || $superSmartState.canUndo}
+                    <div class="operator-meta">
+                        <span class="meta-line">
+                            {#if $superSmartState.humanTakeoverActive}
+                                Manual takeover active
+                            {:else if $superSmartState.activeAction}
+                                {$superSmartState.activeAction.title} · {$superSmartState.activeAction.latencyMs} ms
+                            {:else}
+                                Ready ({$superSmartState.totalExecuted} executed)
+                            {/if}
+                        </span>
+                        {#if $superSmartState.canUndo}
+                            <MaterialButton variant="outlined" icon="undo" style="border-radius: 0; min-height: 32px;" on:click={() => SuperSmartOperator.undoLast()}>Undo</MaterialButton>
+                        {/if}
+                    </div>
+                {/if}
+            {/if}
+        </section>
     </div>
 </div>
 
@@ -260,29 +314,51 @@
         white-space: nowrap;
     }
 
-    .icon-btn {
-        min-width: 34px;
-        min-height: 34px;
-        border-radius: 6px;
-        border: none;
-        background: transparent;
-        color: var(--text);
-        opacity: 0.72;
-        cursor: pointer;
+    .operator-strip {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding-top: 10px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .operator-pending {
         display: flex;
         align-items: center;
-        justify-content: center;
-        -webkit-tap-highlight-color: transparent;
-        transition: background-color 0.14s ease, opacity 0.14s ease, transform 0.1s ease;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 8px;
+        border: 1px solid var(--primary-lighter);
+        background: var(--primary-darkest);
     }
-    @media (hover: hover) {
-        .icon-btn:hover {
-            opacity: 1;
-            background: var(--hover);
-        }
+
+    .pending-text {
+        font-size: 0.8em;
+        font-weight: 600;
+        min-width: 0;
+        overflow-wrap: break-word;
     }
-    .icon-btn:active {
-        transform: scale(0.96);
+
+    .operator-btns {
+        display: flex;
+        gap: 4px;
+        flex-shrink: 0;
+    }
+
+    .operator-meta {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 0.78em;
+        opacity: 0.85;
+    }
+
+    .meta-line {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
     }
 
     .monitor-body {

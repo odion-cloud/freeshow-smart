@@ -288,6 +288,14 @@ impl SttManager {
             let mut hygiene = SessionHygiene::new();
             let mut queue: VecDeque<crate::audio_pipeline::SegmentedUtterance> = VecDeque::new();
             let mut last_vad = "listening";
+            let mut last_partial_at = Instant::now();
+            let mut last_partial_samples: usize = 0;
+            let mut prev_partial_words: Vec<String> = Vec::new();
+            let partial_interval = Duration::from_millis(match model_id.as_str() {
+                "peel-listen-1" => 420,
+                "kirinki-110m" => 550,
+                _ => 700,
+            });
 
             let emit_vad = |next: &'static str, last: &mut &'static str| {
                 if *last != next {
@@ -306,12 +314,16 @@ impl SttManager {
                             paused = true;
                             segmenter.reset();
                             queue.clear();
+                            last_partial_samples = 0;
+                            prev_partial_words.clear();
                             emit_vad("listening", &mut last_vad);
                         }
                         WorkerCmd::Resume => {
                             paused = false;
                             segmenter.reset();
                             queue.clear();
+                            last_partial_samples = 0;
+                            prev_partial_words.clear();
                             if let (ActiveBackend::TinyAsr(ref mut s), Some(m)) = (&mut backend, tinyasr_models_box) {
                                 if let Ok(fresh) = open_tinyasr_session(m, &cfg_clone) {
                                     *s = fresh;
@@ -405,10 +417,63 @@ impl SttManager {
                     }
                     if segmenter.is_speaking() && queue.is_empty() {
                         emit_vad("speaking", &mut last_vad);
+                        let cur_len = segmenter.current_audio().len();
+                        let cur_rtf = status.lock().map(|s| s.ewma_rtf).unwrap_or(0.0);
+                        // Real-time streaming partials for Peel Listen 1, Kirinki-110M, and Parakeet v2
+                        // (self-throttles if EWMA RTF >= 0.55 so live CPU never falls behind!)
+                        if cur_rtf < 0.55
+                            && last_partial_at.elapsed() >= partial_interval
+                            && cur_len >= 7200
+                            && cur_len >= last_partial_samples + 4800
+                        {
+                            last_partial_at = Instant::now();
+                            last_partial_samples = cur_len;
+                            let max_win = (4.5 * SAMPLE_RATE as f32) as usize;
+                            let live_audio = segmenter.current_audio();
+                            let win = if live_audio.len() > max_win {
+                                &live_audio[live_audio.len() - max_win..]
+                            } else {
+                                live_audio
+                            };
+                            let prepared = if input_profile == "soundboard" {
+                                win.to_vec()
+                            } else {
+                                normalize_quiet_audio(win, 0.08, 0.008, 2.2)
+                            };
+                            let partial_res = match &mut backend {
+                                ActiveBackend::Sherpa(eng) => eng.transcribe(&prepared),
+                                ActiveBackend::Kirinki(eng) => eng.transcribe(&prepared),
+                                ActiveBackend::TinyAsr(_) => Ok(String::new()),
+                            };
+                            if let Ok(raw) = partial_res {
+                                let clean = filter_hallucinations(&raw, strict_en, segmenter.current_duration_ms(), false);
+                                if !clean.is_empty() {
+                                    let words: Vec<String> = clean.split_whitespace().map(str::to_string).collect();
+                                    let mut shared = 0usize;
+                                    for (a, b) in prev_partial_words.iter().zip(words.iter()) {
+                                        if a.eq_ignore_ascii_case(b) {
+                                            shared += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    let locked_prefix = words[..shared].join(" ");
+                                    prev_partial_words = words;
+                                    bus.emit(json!({
+                                        "type": "interim",
+                                        "text": clean,
+                                        "lockedPrefix": locked_prefix
+                                    }));
+                                    on_segment(clean, false);
+                                }
+                            }
+                        }
                     }
                 }
 
                 if let Some(job) = queue.pop_front() {
+                    last_partial_samples = 0;
+                    prev_partial_words.clear();
                     let dur_ms = (job.audio.len() as u64 * 1000) / SAMPLE_RATE as u64;
                     if dur_ms < 240 {
                         continue;

@@ -149,8 +149,9 @@
     ]
 
     const superSmartModeOptions = [
-        { value: "autonomous", label: "Autonomous Live (Acts Immediately Like Tech Team)" },
-        { value: "assist", label: "Assist Mode (Highlights & Asks 1-Click Approval)" }
+        { value: "guide", label: "Guide Only (Read-Only Highlights)" },
+        { value: "assist", label: "Approval Mode (1-Click Confirmation)" },
+        { value: "autonomous", label: "Autonomous Live (Immediate Action)" }
     ]
 
     const displayModeOptions = [
@@ -641,76 +642,6 @@
         <MaterialDropdown label="midi.input" options={microphones} value={stt.micDeviceId || ""} on:change={(e) => updateStt("micDeviceId", e.detail)} />
     {/if}
 
-    <div class="hw-row">
-        <div class="hw-info">
-            <span class="hw-label">Test Microphone (20s Cutout Check)</span>
-            <span class="hw-sub">
-                {#if micTestActive}
-                    Listening ({micTestSecondsLeft}s left){micTestPeakDb > -60 ? ` · Peak ${micTestPeakDb} dBFS` : ""}
-                {:else}
-                    Listens for 20 seconds to catch mics that cut out mid-service.
-                {/if}
-            </span>
-        </div>
-        <MaterialButton variant="outlined" icon={micTestActive ? "stop" : "microphone"} on:click={startMicTest}>
-            {micTestActive ? `Stop (${micTestSecondsLeft}s)` : "Start test"}
-        </MaterialButton>
-    </div>
-
-    {#if winAudioStatus?.supported}
-        <div class="hw-row">
-            <div class="hw-info">
-                <span class="hw-label">
-                    Windows Audio Enhancements
-                    {#if winAudioStatus.enhancementsLikely}
-                        <span class="hw-badge warn">Detected On</span>
-                    {/if}
-                </span>
-                <span class="hw-sub">{winAudioStatus.detail}</span>
-            </div>
-            <MaterialButton variant="outlined" disabled={winAudioChecking} on:click={openWinAudioSettings}>
-                {winAudioStatus.enhancementsLikely ? "Turn off" : "Sound settings"}
-            </MaterialButton>
-        </div>
-    {/if}
-
-    <div class="hw-row">
-        <div class="hw-info">
-            <span class="hw-label">Input Volume (Sensitivity)</span>
-            <span class="hw-sub">Adjust gain cleanly without restarting the mic stream.</span>
-        </div>
-        <div class="gain-control">
-            <Slider min={-12} max={18} step={1} bind:value={sliderGainDb} on:input={() => handleMicGainInput(sliderGainDb)} on:change={() => handleMicGainInput(sliderGainDb)} />
-            <button class="db-pill" type="button" title="Click to snap back to 0 dB" on:click={() => handleMicGainInput(0)}>
-                {micGainDb > 0 ? `+${micGainDb}` : micGainDb} dB
-            </button>
-        </div>
-    </div>
-
-    <div class="hw-row">
-        <div class="hw-info">
-            <span class="hw-label">Input Level</span>
-            {#if micTestCutoutWarning}
-                <span class="hw-sub warn-text">{micTestCutoutWarning}</span>
-            {:else}
-                <span class="hw-sub">Live signal meter (keep peaks green/amber, below red).</span>
-            {/if}
-        </div>
-        <div class="led-meter" aria-label="Microphone input level">
-            {#each Array(16) as _, i}
-                {@const threshold = (i + 1) / 16}
-                {@const lit = displayLevel >= threshold * 0.85}
-                <span class="led-bar" class:lit class:amber={i >= 11 && i < 14} class:red={i >= 14}></span>
-            {/each}
-        </div>
-    </div>
-
-    <MaterialToggleSwitch
-        label="Noise Cancellation (Reduce Fan & Room Noise)"
-        checked={denoiserMode !== "off"}
-        on:change={(e) => updateStt("denoiserMode", e.detail ? (stt.denoiserMode && stt.denoiserMode !== "off" ? stt.denoiserMode : "gtcrn") : "off")}
-    />
-
     <MaterialDropdown label="Speech Model" options={modelOptions} value={selectedVariant} on:change={(e) => handleModelChange(e.detail)} />
 
     {#if isCloudSelected && cloudKeyMeta}
@@ -734,44 +665,112 @@
     {/if}
 
     <MaterialDropdown label="settings.language" options={languageOptions} value={selectedLanguage} on:change={(e) => updateStt("language", e.detail)} />
-    <MaterialDropdown label="Audio Environment" options={profileOptions} value={selectedProfile} on:change={(e) => updateStt("inputProfile", e.detail)} />
-    <MaterialToggleSwitch label="Record Microphone Sound" checked={recordMicrophone} on:change={(e) => updateStt("recordMicrophone", e.detail)} />
-    <MaterialToggleSwitch label="Record Device / System Sound" checked={recordSystemAudio} on:change={(e) => updateStt("recordSystemAudio", e.detail)} />
-    <MaterialToggleSwitch label="Auto-Start Listening on App Launch" checked={autoStartOnLaunch} on:change={(e) => updateStt("autoStartOnLaunch", e.detail)} />
-    <MaterialDropdown label="Transcript Display Mode" options={displayModeOptions} value={transcriptDisplayMode} on:change={(e) => updateStt("transcriptDisplayMode", e.detail)} />
 
-    <Title label="Super Smart Tech-Team Operator (100% Free & Local)" icon="ai" />
+    <AutoScriptureOptions />
+
+    <Title label="Summary Notes & Local Brain" icon="notes" />
+    <LlmOptions />
+    <MaterialToggleSwitch label="Auto-Update Summary Notes Live" checked={$ai.autoNotes !== false} on:change={(e) => updateRoot("autoNotes", e.detail)} />
+
+    <Title label="Super Smart Operator" icon="ai" />
     <MaterialToggleSwitch
-        label="Super Smart Autonomous Mode (Show & Operate Scripture, Shows, Lyrics & Notes Live)"
+        label="Enable Super Smart Operator"
         checked={Boolean($ai.superSmart)}
         on:change={(e) => updateRoot("superSmart", e.detail)}
     />
     {#if $ai.superSmart}
         <MaterialDropdown
-            label="Operator Control Mode"
+            label="Control Mode"
             options={superSmartModeOptions}
-            value={$ai.superSmartMode === "assist" ? "assist" : "autonomous"}
+            value={$ai.superSmartMode === "guide" || $ai.superSmartMode === "assist" ? $ai.superSmartMode : "autonomous"}
             on:change={(e) => updateRoot("superSmartMode", e.detail)}
         />
     {/if}
 
-    <AutoScriptureOptions />
-
-    <Title label="Summary Notes & AI Assistant" icon="notes" />
-    <LlmOptions />
-    <MaterialToggleSwitch label="Auto-Update Summary Notes Live (Off Saves CPU/RAM)" checked={$ai.autoNotes !== false} on:change={(e) => updateRoot("autoNotes", e.detail)} />
-    <MaterialToggleSwitch label="Real-Time Brain Detection During Speech (Off Saves ~600 MB RAM)" checked={Boolean($ai.realtimeLlmDetection)} on:change={(e) => updateRoot("realtimeLlmDetection", e.detail)} />
-    <MaterialToggleSwitch label="Real-Time Companion Broadcast (WebSocket Sync)" checked={Boolean($ai.realtimeBroadcast)} on:change={(e) => updateRoot("realtimeBroadcast", e.detail)} />
-
-    <Title label="Panel Memory & Auto-Flush" icon="delete" />
-    <MaterialDropdown label="Live Transcript Auto-Flush (Notes keep full archive)" options={transcriptFlushOptions} value={transcriptMaxWords} on:change={(e) => updateAutoFlush("transcriptMaxWords", Number(e.detail))} />
-    <MaterialDropdown label="Detection Queue Auto-Flush" options={queueFlushOptions} value={queueMaxAgeSec} on:change={(e) => updateAutoFlush("queueMaxAgeSec", Number(e.detail))} />
-    <MaterialDropdown label="Activity Timeline Cap" options={activityFlushOptions} value={activityMaxItems} on:change={(e) => updateAutoFlush("activityMaxItems", Number(e.detail))} />
-    <MaterialDropdown label="Summary Notes Section Cap" options={notesFlushOptions} value={notesMaxSections} on:change={(e) => updateAutoFlush("notesMaxSections", Number(e.detail))} />
-
     <details class="advanced-box">
-        <summary>Advanced Sanctuary, Noise & Vocabulary Settings</summary>
+        <summary>Advanced Audio, Memory & Sanctuary Settings</summary>
         <div class="advanced-inner">
+            <div class="hw-row">
+                <div class="hw-info">
+                    <span class="hw-label">Test Microphone (20s Cutout Check)</span>
+                    <span class="hw-sub">
+                        {#if micTestActive}
+                            Listening ({micTestSecondsLeft}s left){micTestPeakDb > -60 ? ` · Peak ${micTestPeakDb} dBFS` : ""}
+                        {:else}
+                            Listens for 20 seconds to catch mics that cut out mid-service.
+                        {/if}
+                    </span>
+                </div>
+                <MaterialButton variant="outlined" icon={micTestActive ? "stop" : "microphone"} on:click={startMicTest}>
+                    {micTestActive ? `Stop (${micTestSecondsLeft}s)` : "Start test"}
+                </MaterialButton>
+            </div>
+
+            {#if winAudioStatus?.supported}
+                <div class="hw-row">
+                    <div class="hw-info">
+                        <span class="hw-label">
+                            Windows Audio Enhancements
+                            {#if winAudioStatus.enhancementsLikely}
+                                <span class="hw-badge warn">Detected On</span>
+                            {/if}
+                        </span>
+                        <span class="hw-sub">{winAudioStatus.detail}</span>
+                    </div>
+                    <MaterialButton variant="outlined" disabled={winAudioChecking} on:click={openWinAudioSettings}>
+                        {winAudioStatus.enhancementsLikely ? "Turn off" : "Sound settings"}
+                    </MaterialButton>
+                </div>
+            {/if}
+
+            <div class="hw-row">
+                <div class="hw-info">
+                    <span class="hw-label">Input Volume (Sensitivity)</span>
+                    <span class="hw-sub">Adjust gain cleanly without restarting the mic stream.</span>
+                </div>
+                <div class="gain-control">
+                    <Slider min={-12} max={18} step={1} bind:value={sliderGainDb} on:input={() => handleMicGainInput(sliderGainDb)} on:change={() => handleMicGainInput(sliderGainDb)} />
+                    <button class="db-pill" type="button" title="Click to snap back to 0 dB" on:click={() => handleMicGainInput(0)}>
+                        {micGainDb > 0 ? `+${micGainDb}` : micGainDb} dB
+                    </button>
+                </div>
+            </div>
+
+            <div class="hw-row">
+                <div class="hw-info">
+                    <span class="hw-label">Input Level</span>
+                    {#if micTestCutoutWarning}
+                        <span class="hw-sub warn-text">{micTestCutoutWarning}</span>
+                    {:else}
+                        <span class="hw-sub">Live signal meter (keep peaks green/amber, below red).</span>
+                    {/if}
+                </div>
+                <div class="led-meter" aria-label="Microphone input level">
+                    {#each Array(16) as _, i}
+                        {@const threshold = (i + 1) / 16}
+                        {@const lit = displayLevel >= threshold * 0.85}
+                        <span class="led-bar" class:lit class:amber={i >= 11 && i < 14} class:red={i >= 14}></span>
+                    {/each}
+                </div>
+            </div>
+
+            <MaterialToggleSwitch
+                label="Noise Cancellation (Reduce Fan & Room Noise)"
+                checked={denoiserMode !== "off"}
+                on:change={(e) => updateStt("denoiserMode", e.detail ? (stt.denoiserMode && stt.denoiserMode !== "off" ? stt.denoiserMode : "gtcrn") : "off")}
+            />
+            <MaterialDropdown label="Audio Environment" options={profileOptions} value={selectedProfile} on:change={(e) => updateStt("inputProfile", e.detail)} />
+            <MaterialToggleSwitch label="Record Microphone Sound" checked={recordMicrophone} on:change={(e) => updateStt("recordMicrophone", e.detail)} />
+            <MaterialToggleSwitch label="Record Device / System Sound" checked={recordSystemAudio} on:change={(e) => updateStt("recordSystemAudio", e.detail)} />
+            <MaterialToggleSwitch label="Auto-Start Listening on App Launch" checked={autoStartOnLaunch} on:change={(e) => updateStt("autoStartOnLaunch", e.detail)} />
+            <MaterialDropdown label="Transcript Display Mode" options={displayModeOptions} value={transcriptDisplayMode} on:change={(e) => updateStt("transcriptDisplayMode", e.detail)} />
+            <MaterialToggleSwitch label="Real-Time Brain Detection During Speech (Off Saves RAM)" checked={Boolean($ai.realtimeLlmDetection)} on:change={(e) => updateRoot("realtimeLlmDetection", e.detail)} />
+            <MaterialToggleSwitch label="Real-Time Companion Broadcast (WebSocket Sync)" checked={Boolean($ai.realtimeBroadcast)} on:change={(e) => updateRoot("realtimeBroadcast", e.detail)} />
+
+            <MaterialDropdown label="Live Transcript Auto-Flush (Notes keep full archive)" options={transcriptFlushOptions} value={transcriptMaxWords} on:change={(e) => updateAutoFlush("transcriptMaxWords", Number(e.detail))} />
+            <MaterialDropdown label="Detection Queue Auto-Flush" options={queueFlushOptions} value={queueMaxAgeSec} on:change={(e) => updateAutoFlush("queueMaxAgeSec", Number(e.detail))} />
+            <MaterialDropdown label="Activity Timeline Cap" options={activityFlushOptions} value={activityMaxItems} on:change={(e) => updateAutoFlush("activityMaxItems", Number(e.detail))} />
+            <MaterialDropdown label="Summary Notes Section Cap" options={notesFlushOptions} value={notesMaxSections} on:change={(e) => updateAutoFlush("notesMaxSections", Number(e.detail))} />
             {#if recordMicrophone}
                 <MaterialToggleSwitch label="Ignore Laptop Speaker Bleed on Mic (Echo Cancellation)" checked={ignoreInternalAudio} on:change={(e) => updateStt("ignoreInternalAudio", e.detail)} />
             {/if}

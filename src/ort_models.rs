@@ -8,6 +8,36 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+/// Detects available native GPU acceleration provider for ONNX/Sherpa/Brain inference.
+pub fn detect_gpu_acceleration() -> &'static str {
+    if cfg!(target_os = "macos") {
+        return "metal";
+    }
+    let check_dir = |dir: &Path| -> Option<&'static str> {
+        if dir.join("onnxruntime_providers_cuda.dll").is_file() || dir.join("ggml-cuda.dll").is_file() {
+            return Some("cuda");
+        }
+        if dir.join("DirectML.dll").is_file() {
+            return Some("directml");
+        }
+        if dir.join("ggml-vulkan.dll").is_file() || dir.join("libggml-vulkan.so").is_file() {
+            return Some("vulkan");
+        }
+        None
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Some(b) = check_dir(dir) {
+                return b;
+            }
+        }
+    }
+    if let Some(b) = check_dir(&crate::config::default_bin_dir().join("brain-runtime")) {
+        return b;
+    }
+    "cpu"
+}
+
 const SAMPLE_RATE: usize = 16_000;
 const KIRINKI_MAX_SAMPLES: usize = 15 * SAMPLE_RATE; // 240_000
 const KIRINKI_OVERLAP_SAMPLES: usize = 2 * SAMPLE_RATE; // 32_000

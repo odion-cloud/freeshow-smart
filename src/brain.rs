@@ -1,6 +1,6 @@
 //! Native Rust Local Brain runtime manager (`llama-server.exe` / `llama-server`).
 //! Automatically selects Vulkan/CUDA/Metal GPU offload when available, falling back cleanly
-//! to bounded CPU threads (`-t 2 -c 2048`) so live STT and FreeShow UI stay smooth.
+//! to bounded CPU threads (`-t 2 -c 3072`) so live STT and FreeShow UI stay smooth.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -189,7 +189,7 @@ impl BrainManager {
         } else {
             (cores / 4).clamp(1, 2)
         };
-        let ctx_size = if gpu_layers > 0 { "3072" } else { "1536" };
+        let ctx_size = if gpu_layers > 0 { "4096" } else { "3072" };
 
         let mut cmd = Command::new(exe);
         cmd.current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
@@ -299,8 +299,8 @@ impl BrainManager {
             "model": model_id,
             "temperature": req.temperature.unwrap_or(0.15),
             "top_p": 0.9,
-            "repeat_penalty": 1.18,
-            "repeat_last_n": 96,
+            "repeat_penalty": 1.08,
+            "repeat_last_n": 64,
             "max_tokens": req.max_tokens.unwrap_or(1024),
             "messages": messages,
         });
@@ -318,15 +318,25 @@ impl BrainManager {
 
         if model_id.to_lowercase().contains("qwen3") {
             body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-            body["reasoning_format"] = json!("none");
         }
 
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
         let resp = ureq::post(&url)
-            .timeout(Duration::from_secs(45))
+            .timeout(Duration::from_secs(90))
             .set("Content-Type", "application/json")
             .send_json(body)
-            .map_err(|e| format!("Local Brain completion failed: {e}"))?;
+            .map_err(|e| match e {
+                ureq::Error::Status(code, resp) => {
+                    let body_text = resp.into_string().unwrap_or_default();
+                    let detail = body_text.trim();
+                    if detail.is_empty() {
+                        format!("Local Brain completion failed (HTTP {code})")
+                    } else {
+                        format!("Local Brain completion failed (HTTP {code}): {detail}")
+                    }
+                }
+                other => format!("Local Brain completion failed: {other}"),
+            })?;
 
         let data: Value = resp
             .into_json()

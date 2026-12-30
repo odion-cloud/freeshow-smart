@@ -15,6 +15,7 @@ use crate::audio_pipeline::{
     filter_hallucinations, normalize_quiet_audio, LiveSegmenter, SAMPLE_RATE,
 };
 use crate::config::DaemonConfig;
+use crate::miskal_engine::MiskalEngine;
 use crate::models::model_dir_for;
 use crate::ort_models::KirinkiEngine;
 use crate::sherpa_ffi::SherpaOfflineEngine;
@@ -78,6 +79,7 @@ enum ActiveBackend {
     TinyAsr(tinyasr::Session<'static>),
     Sherpa(SherpaOfflineEngine),
     Kirinki(KirinkiEngine),
+    Miskal(MiskalEngine),
 }
 
 // SAFETY: only accessed from the single STT worker thread.
@@ -297,6 +299,13 @@ impl SttManager {
                         return;
                     }
                 },
+                "miskal-en" => match MiskalEngine::load(&model_dir, threads.min(2)) {
+                    Ok(e) => ActiveBackend::Miskal(e),
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                },
                 other => {
                     let _ = ready_tx.send(Err(format!("Model '{other}' is not a native Rust STT engine")));
                     return;
@@ -314,7 +323,7 @@ impl SttManager {
             let _ = ready_tx.send(Ok(()));
 
             let max_seg = match model_id.as_str() {
-                "peel-listen-1" => (5.5 * SAMPLE_RATE as f32) as usize,
+                "peel-listen-1" | "miskal-en" => (5.5 * SAMPLE_RATE as f32) as usize,
                 "kirinki-110m" => (5.0 * SAMPLE_RATE as f32) as usize,
                 _ => (4.5 * SAMPLE_RATE as f32) as usize,
             };
@@ -327,6 +336,7 @@ impl SttManager {
             let mut last_partial_samples: usize = 0;
             let mut prev_partial_words: Vec<String> = Vec::new();
             let partial_interval = Duration::from_millis(match model_id.as_str() {
+                "miskal-en" => 300,
                 "peel-listen-1" => 420,
                 "kirinki-110m" => 550,
                 _ => 700,
@@ -485,6 +495,7 @@ impl SttManager {
                             let partial_res = match &mut backend {
                                 ActiveBackend::Sherpa(eng) => eng.transcribe(&prepared),
                                 ActiveBackend::Kirinki(eng) => eng.transcribe(&prepared),
+                                ActiveBackend::Miskal(eng) => eng.transcribe_partial(&prepared),
                                 ActiveBackend::TinyAsr(_) => Ok(String::new()),
                             };
                             if let Ok(raw) = partial_res {
@@ -530,10 +541,12 @@ impl SttManager {
                     } else {
                         normalize_quiet_audio(&job.audio, 0.08, 0.008, 2.2)
                     };
+                    let cur_rtf_for_final = status.lock().map(|s| s.ewma_rtf).unwrap_or(0.0);
                     let t0 = Instant::now();
                     let decoded = match &mut backend {
                         ActiveBackend::Sherpa(eng) => eng.transcribe(&prepared),
                         ActiveBackend::Kirinki(eng) => eng.transcribe(&prepared),
+                        ActiveBackend::Miskal(eng) => eng.transcribe_final(&prepared, cur_rtf_for_final > 0.25),
                         ActiveBackend::TinyAsr(_) => Ok(String::new()),
                     };
                     let dt = t0.elapsed().as_secs_f32();

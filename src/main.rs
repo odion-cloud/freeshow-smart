@@ -4,6 +4,7 @@ mod bible;
 mod brain;
 mod config;
 mod freeshow_api;
+mod miskal_engine;
 mod models;
 mod ort_models;
 mod server;

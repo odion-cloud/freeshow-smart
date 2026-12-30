@@ -1,7 +1,7 @@
 {
   "id": "freeshow-smart",
   "name": "FreeShow Smart",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "mode": "headless-rust",
   "repo": "odion-cloud/freeshow-smart",
   "releaseAsset": "freeshow-smart-win-x64.zip",

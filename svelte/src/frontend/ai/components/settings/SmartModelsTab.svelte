@@ -48,6 +48,16 @@
             tierRank: 2
         },
         {
+            id: "miskal-en",
+            title: "Freya Miskal Nano EN (7.7 MB Pure Rust — Ultra-Light)",
+            subtitle: "Apache-2.0 looped Conformer + ternary LM (<40 MB RAM, ultra-fast dual-pass CPU engine, requires FreeShow Smart).",
+            sizeLabel: "7.7 MB",
+            group: "stt",
+            variant: "miskal-en",
+            engineName: "miskal",
+            tierRank: 3
+        },
+        {
             id: "kirinki-110m",
             title: "Kirinki-110M (Parakeet TDT INT8 — Native Rust ORT)",
             subtitle: "19.1× RT English dictation ONNX model (~328 MB RAM, requires FreeShow Smart module).",
@@ -55,7 +65,7 @@
             group: "stt",
             variant: "kirinki-110m",
             engineName: "kirinki",
-            tierRank: 3
+            tierRank: 4
         },
         {
             id: "sherpa-parakeet-v2-en",
@@ -65,7 +75,7 @@
             group: "stt",
             variant: "sherpa-parakeet-v2-en",
             engineName: "sherpa",
-            tierRank: 4
+            tierRank: 5
         },
         {
             id: "cohere-nano-q4",
@@ -75,7 +85,7 @@
             group: "stt",
             variant: "cohere-nano-q4",
             engineName: "tstt",
-            tierRank: 5
+            tierRank: 6
         },
         {
             id: "earshot-nano-q4",
@@ -85,7 +95,7 @@
             group: "stt",
             variant: "earshot-nano-q4",
             engineName: "earshot",
-            tierRank: 6
+            tierRank: 7
         },
         {
             id: "minko-voice-isolation",

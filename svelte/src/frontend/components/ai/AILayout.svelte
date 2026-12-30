@@ -80,7 +80,7 @@
             userEditedLocally = false
             setSummaryNotesLockedByUser(false)
             editorRef?.setExternalHtml(noteHtml, forceOverwrite)
-            newToast(doc.mode === "llm" ? "Summary notes formatted with AI" : "Summary notes formatted")
+            newToast(doc.mode === "llm" ? "Summary notes formatted with AI Brain" : "Summary notes formatted (Local Fast)")
         } finally {
             isGenerating = false
         }
@@ -180,6 +180,11 @@
             {#if wordCount > 0}
                 <span class="word-meta">{wordCount}w</span>
             {/if}
+            {#if $summaryNote}
+                <span class="note-mode-tag" class:llm={$summaryNote.mode === "llm"}>
+                    {$summaryNote.mode === "llm" ? "AI Brain" : "Local Fast"}
+                </span>
+            {/if}
         </div>
 
         <div class="header-actions-row">
@@ -266,6 +271,22 @@
         font-size: 0.76em;
         opacity: 0.5;
         font-variant-numeric: tabular-nums;
+    }
+
+    .note-mode-tag {
+        font-size: 0.7em;
+        font-weight: 600;
+        padding: 2px 6px;
+        border: 1px solid var(--primary-lighter);
+        color: var(--text);
+        opacity: 0.72;
+        white-space: nowrap;
+    }
+
+    .note-mode-tag.llm {
+        color: #7ee787;
+        border-color: rgba(126, 231, 135, 0.35);
+        opacity: 1;
     }
 
     .header-actions-row {

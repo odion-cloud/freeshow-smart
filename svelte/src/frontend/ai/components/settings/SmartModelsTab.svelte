@@ -11,6 +11,7 @@
     import { newToast } from "../../../utils/common"
     import { resolveSttVariant } from "../../stt/stt"
     import { resetLocalBrainAvailability } from "../../llm/llmManager"
+    import { llmSession } from "../../llm/llmSession"
     import { highlightedSmartModel, smartSettingsTab } from "./smartSettingsState"
 
     interface ModelCatalogEntry {
@@ -250,6 +251,8 @@
             ...a,
             llm: { ...(a.llm || {}), provider: "local_llama", model: entry.id }
         }))
+        void llmSession.refreshConfig()
+        void requestMain(Main.AI_SETUP, { action: "stop_brain", engineId: entry.id }).catch(() => {})
         if (notify) newToast(`Active Brain model: ${entry.title}`)
     }
 

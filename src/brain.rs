@@ -129,12 +129,14 @@ struct RunningBrain {
 #[derive(Clone, Default)]
 pub struct BrainManager {
     inner: Arc<Mutex<Option<RunningBrain>>>,
+    switch_lock: Arc<Mutex<()>>,
 }
 
 impl BrainManager {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
+            switch_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -215,7 +217,8 @@ impl BrainManager {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         }
 
         let mut child = cmd
@@ -249,6 +252,7 @@ impl BrainManager {
     }
 
     fn ensure_running(&self, requested_model: Option<&str>) -> Result<(u16, String, u32), String> {
+        let _switch_guard = self.switch_lock.lock().unwrap();
         let exe = executable_path()
             .ok_or_else(|| "Local Brain runtime (llama-server) is not installed yet.".to_string())?;
         let model_id = resolve_model_id(requested_model)

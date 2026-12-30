@@ -95,13 +95,14 @@ pub fn open_tinyasr_session<'m>(
     models: &'m Models,
     cfg: &DaemonConfig,
 ) -> Result<Session<'m>, String> {
+    let t_start = Instant::now();
     let mut s = Session::new(
         models,
         &cfg.language,
         Options {
-            clock: None,
+            clock: Some(Box::new(move || t_start.elapsed().as_secs_f64())),
             decode_rtf: 0.05,
-            beam: cfg.beam.clamp(1, 4),
+            beam: cfg.beam.clamp(1, 2),
             low_cpu: true,
         },
     )?;
@@ -118,6 +119,7 @@ pub struct TranscriptLog {
     words_ring: VecDeque<String>,
     max_words: usize,
     notes_dir: PathBuf,
+    write_disk: bool,
     pub partial: String,
     pub total_words: usize,
 }
@@ -130,9 +132,14 @@ impl TranscriptLog {
             words_ring: VecDeque::with_capacity(max_words + 16),
             max_words: max_words.max(30),
             notes_dir: dir,
+            write_disk: true,
             partial: String::new(),
             total_words: 0,
         }
+    }
+
+    pub fn set_write_disk(&mut self, enabled: bool) {
+        self.write_disk = enabled;
     }
 
     pub fn push_final(&mut self, line: &str) {
@@ -149,6 +156,9 @@ impl TranscriptLog {
         }
         self.partial.clear();
 
+        if !self.write_disk {
+            return;
+        }
         // Append straight to Documents\FreeShow\Notes\YYYY-MM-DD_Live_Transcript.txt
         let stamp = Local::now().format("%Y-%m-%d").to_string();
         let file = self.notes_dir.join(format!("{stamp}_Live_Transcript.txt"));

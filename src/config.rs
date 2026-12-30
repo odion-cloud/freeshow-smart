@@ -92,7 +92,7 @@ impl Default for DaemonConfig {
             voice_isolation: false,
             notes_dir: docs.join("Notes").to_string_lossy().to_string(),
             threads: 2,
-            beam: 3,
+            beam: 1,
             auto_present: true,
             auto_present_mode: "high".to_string(),
             language: "en".to_string(),

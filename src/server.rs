@@ -50,7 +50,6 @@ pub struct SharedState {
     pub detections: VecDeque<DetectedScripture>,
     pub freeshow_connected: bool,
     pub stt: SttManager,
-    pub brain: BrainManager,
     pub ws: Option<WsHub>,
 }
 
@@ -115,8 +114,10 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
     let scripture_engine = ScriptureEngine::new(cfg.cooldown_sec);
     let init_connected = FreeShowClient::new(cfg.freeshow_rest_url.clone(), cfg.freeshow_auth_key.clone()).ping();
     let stt = SttManager::new(&cfg.active_model);
+    let audio_sink = stt.audio_sink();
     let event_bus = stt.bus.clone();
     let brain = BrainManager::new();
+    let brain_handle = brain.clone();
     let ws = WsHub::start(cfg.ws_port).ok();
     let active_ws_port = ws.as_ref().map(|h| h.port()).unwrap_or(0);
 
@@ -128,7 +129,6 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
         detections: VecDeque::new(),
         freeshow_connected: init_connected,
         stt,
-        brain,
         ws,
     }));
 
@@ -196,14 +196,16 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
             continue;
         }
 
-        // Fast binary path for raw PCM16 16kHz mono audio push from FreeShow
+        // Fast lock-free path for raw PCM16 16kHz mono audio push from FreeShow (never blocked by SharedState or Brain!)
         if method == Method::Post && url_path == "/stt/audio" {
             let mut raw = Vec::with_capacity(4096);
             let _ = req.as_reader().read_to_end(&mut raw);
             if !raw.is_empty() {
                 let samples = int16_le_to_f32(&raw);
-                if let Ok(st) = shared.lock() {
-                    st.stt.push_audio(samples);
+                if let Ok(guard) = audio_sink.lock() {
+                    if let Some(ref tx) = *guard {
+                        let _ = tx.try_send(samples);
+                    }
                 }
             }
             let _ = req.respond(json_resp(200, r#"{"ok":true}"#.to_string()));
@@ -213,6 +215,201 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
         let mut body_str = String::new();
         if method == Method::Post {
             let _ = req.as_reader().read_to_string(&mut body_str);
+        }
+
+        // Dispatch potentially blocking/slow routes onto dedicated worker threads so /stt/audio always responds in <1ms!
+        if matches!(
+            (&method, url_path.as_str()),
+            (Method::Get, "/brain/status")
+                | (Method::Post, "/brain/stop")
+                | (Method::Post, "/brain/complete")
+                | (Method::Post, "/mcp/call")
+                | (Method::Post, "/project")
+                | (Method::Post, "/stt/start")
+                | (Method::Post, "/start")
+                | (Method::Get, "/devices")
+        ) {
+            let shared_t = shared.clone();
+            let brain_t = brain_handle.clone();
+            thread::spawn(move || {
+                let resp = match (method, url_path.as_str()) {
+                    (Method::Get, "/brain/status") => {
+                        json_resp(200, serde_json::to_string(&brain_t.status()).unwrap())
+                    }
+                    (Method::Post, "/brain/stop") => {
+                        brain_t.stop();
+                        json_resp(200, r#"{"ok":true}"#.to_string())
+                    }
+                    (Method::Post, "/brain/complete") => {
+                        match serde_json::from_str::<BrainCompleteRequest>(&body_str) {
+                            Ok(breq) => match brain_t.complete(breq) {
+                                Ok((text, model, gpu_layers)) => json_resp(
+                                    200,
+                                    json!({ "ok": true, "text": text, "model": model, "gpuLayers": gpu_layers }).to_string(),
+                                ),
+                                Err(e) => json_resp(503, json!({ "ok": false, "error": e }).to_string()),
+                            },
+                            Err(e) => json_resp(400, json!({ "ok": false, "error": e.to_string() }).to_string()),
+                        }
+                    }
+                    (Method::Get, "/devices") => {
+                        json_resp(200, json!({ "devices": list_input_devices() }).to_string())
+                    }
+                    (Method::Post, "/project") => {
+                        let (url, key, bible_id) = {
+                            let st = shared_t.lock().unwrap();
+                            (
+                                st.config.freeshow_rest_url.clone(),
+                                st.config.freeshow_auth_key.clone(),
+                                st.config.freeshow_bible_id.clone(),
+                            )
+                        };
+                        let client = FreeShowClient::new(url, key);
+                        let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
+                        let res = if parsed.get("clear").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            client.clear_slide()
+                        } else if let Some(r) = parsed.get("reference").and_then(|x| x.as_str()) {
+                            client.start_scripture(r, if bible_id.is_empty() { None } else { Some(&bible_id) })
+                        } else {
+                            Err("Missing reference".to_string())
+                        };
+                        match res {
+                            Ok(()) => json_resp(200, r#"{"ok":true}"#.to_string()),
+                            Err(e) => json_resp(502, json!({ "ok": false, "error": e }).to_string()),
+                        }
+                    }
+                    (Method::Post, "/mcp/call") => {
+                        let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
+                        let name = parsed.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        let args = parsed.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                        match name {
+                            "status" => {
+                                let st = shared_t.lock().unwrap();
+                                let ss = st.stt.snapshot();
+                                json_resp(200, json!({ "ok": true, "result": { "state": ss.state, "model": ss.model, "bible": st.bible.name, "rss_mb": current_rss_mb(), "freeshow_connected": st.freeshow_connected } }).to_string())
+                            }
+                            "detect_scripture" => {
+                                let text = args.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                                let is_final = args.get("isFinal").and_then(|x| x.as_bool()).unwrap_or(true);
+                                let mut st = shared_t.lock().unwrap();
+                                let bible = st.bible.clone();
+                                let mode = st.config.auto_present_mode.clone();
+                                match st.scripture_engine.process_text(text, is_final, &bible) {
+                                    Some(ScriptureAction::Present(d)) => json_resp(200, json!({ "ok": true, "result": { "detected": d, "autoPresent": should_auto_present(d.confidence, &mode) } }).to_string()),
+                                    Some(ScriptureAction::ClearSlide) => json_resp(200, r#"{"ok":true,"result":{"action":"clear"}}"#.to_string()),
+                                    None => json_resp(200, r#"{"ok":true,"result":{"detected":null}}"#.to_string()),
+                                }
+                            }
+                            "project_scripture" => {
+                                let r = args.get("reference").and_then(|x| x.as_str()).unwrap_or("");
+                                if r.is_empty() {
+                                    json_resp(400, json!({ "ok": false, "error": "Missing reference" }).to_string())
+                                } else {
+                                    let (url, key, bible_id) = {
+                                        let st = shared_t.lock().unwrap();
+                                        (st.config.freeshow_rest_url.clone(), st.config.freeshow_auth_key.clone(), st.config.freeshow_bible_id.clone())
+                                    };
+                                    let client = FreeShowClient::new(url, key);
+                                    match client.start_scripture(r, if bible_id.is_empty() { None } else { Some(&bible_id) }) {
+                                        Ok(()) => json_resp(200, json!({ "ok": true, "result": { "projected": r } }).to_string()),
+                                        Err(e) => json_resp(502, json!({ "ok": false, "error": e }).to_string()),
+                                    }
+                                }
+                            }
+                            "clear_slide" => {
+                                let (url, key) = {
+                                    let st = shared_t.lock().unwrap();
+                                    (st.config.freeshow_rest_url.clone(), st.config.freeshow_auth_key.clone())
+                                };
+                                match FreeShowClient::new(url, key).clear_slide() {
+                                    Ok(()) => json_resp(200, json!({ "ok": true, "result": { "cleared": true } }).to_string()),
+                                    Err(e) => json_resp(502, json!({ "ok": false, "error": e }).to_string()),
+                                }
+                            }
+                            "brain_complete" => {
+                                match serde_json::from_value::<BrainCompleteRequest>(args) {
+                                    Ok(breq) => match brain_t.complete(breq) {
+                                        Ok((text, model, gpu_layers)) => json_resp(200, json!({ "ok": true, "result": { "text": text, "model": model, "gpuLayers": gpu_layers } }).to_string()),
+                                        Err(e) => json_resp(503, json!({ "ok": false, "error": e }).to_string()),
+                                    },
+                                    Err(e) => json_resp(400, json!({ "ok": false, "error": e.to_string() }).to_string()),
+                                }
+                            }
+                            _ => json_resp(404, json!({ "ok": false, "error": format!("Unknown MCP tool: {name}") }).to_string()),
+                        }
+                    }
+                    (Method::Post, "/stt/start") | (Method::Post, "/start") => {
+                        let start_req: StartSttRequest = serde_json::from_str(&body_str).unwrap_or_default();
+                        let write_disk = start_req.use_mic.unwrap_or(false);
+                        let cfg_snap = {
+                            let mut st = shared_t.lock().unwrap();
+                            st.log.set_write_disk(write_disk);
+                            let mut changed = false;
+                            if let Some(ref mode) = start_req.auto_present_mode {
+                                if matches!(mode.as_str(), "ask" | "highest" | "high" | "medium") {
+                                    st.config.auto_present_mode = mode.clone();
+                                    changed = true;
+                                }
+                            }
+                            if let Some(ref bf) = start_req.bible_file {
+                                if !bf.trim().is_empty() && st.config.bible_file != *bf {
+                                    st.config.bible_file = bf.clone();
+                                    st.bible = load_active_bible(&st.config);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let _ = st.config.save();
+                            }
+                            st.config.clone()
+                        };
+                        let cb_shared = shared_t.clone();
+                        let on_seg = Arc::new(move |text: String, is_final: bool| {
+                            let mut st = cb_shared.lock().unwrap();
+                            if is_final {
+                                st.log.push_final(&text);
+                            }
+                            if let Some(ref ws) = st.ws {
+                                ws.broadcast("stt_transcript", json!({ "text": text, "isFinal": is_final }));
+                            }
+                            let bible = st.bible.clone();
+                            let mode = st.config.auto_present_mode.clone();
+                            let act = st.scripture_engine.process_text(&text, is_final, &bible);
+                            if let Some(ScriptureAction::Present(d)) = act {
+                                let auto_present = st.config.auto_present && should_auto_present(d.confidence, &mode);
+                                let ev = json!({
+                                    "type": "scripture",
+                                    "reference": d.reference,
+                                    "book": d.book,
+                                    "chapter": d.chapter,
+                                    "verse": d.verse,
+                                    "endVerse": d.end_verse,
+                                    "kind": d.kind,
+                                    "confidence": d.confidence,
+                                    "autoPresent": auto_present,
+                                    "verseText": d.verse_text,
+                                });
+                                st.stt.bus.emit(ev.clone());
+                                if let Some(ref ws) = st.ws {
+                                    ws.broadcast("ai_scripture", ev);
+                                }
+                                st.detections.push_front(d);
+                                while st.detections.len() > 25 {
+                                    st.detections.pop_back();
+                                }
+                            }
+                        });
+                        let mut st = shared_t.lock().unwrap();
+                        match st.stt.start(start_req, &cfg_snap, on_seg) {
+                            Ok(()) => json_resp(200, r#"{"ok":true}"#.to_string()),
+                            Err(e) => json_resp(500, json!({ "ok": false, "error": e }).to_string()),
+                        }
+                    }
+                    _ => json_resp(404, json!({ "error": "Not found" }).to_string()),
+                };
+                let _ = req.respond(resp);
+            });
+            continue;
         }
 
         let resp = match (method, url_path.as_str()) {
@@ -261,71 +458,6 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                 let list = scan_models(&active_model);
                 let installed_count = list.iter().filter(|m| m.installed).count();
                 json_resp(200, json!({ "models": list, "installed_count": installed_count }).to_string())
-            }
-            (Method::Post, "/stt/start") | (Method::Post, "/start") => {
-                let start_req: StartSttRequest = serde_json::from_str(&body_str).unwrap_or_default();
-                {
-                    let mut st = shared.lock().unwrap();
-                    let mut changed = false;
-                    if let Some(ref mode) = start_req.auto_present_mode {
-                        if matches!(mode.as_str(), "ask" | "highest" | "high" | "medium") {
-                            st.config.auto_present_mode = mode.clone();
-                            changed = true;
-                        }
-                    }
-                    if let Some(ref bf) = start_req.bible_file {
-                        if !bf.trim().is_empty() && st.config.bible_file != *bf {
-                            st.config.bible_file = bf.clone();
-                            st.bible = load_active_bible(&st.config);
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        let _ = st.config.save();
-                    }
-                }
-                let cb_shared = shared.clone();
-                let on_seg = Arc::new(move |text: String, is_final: bool| {
-                    let mut st = cb_shared.lock().unwrap();
-                    if is_final {
-                        st.log.push_final(&text);
-                    }
-                    if let Some(ref ws) = st.ws {
-                        ws.broadcast("stt_transcript", json!({ "text": text, "isFinal": is_final }));
-                    }
-                    let bible = st.bible.clone();
-                    let mode = st.config.auto_present_mode.clone();
-                    let act = st.scripture_engine.process_text(&text, is_final, &bible);
-                    if let Some(ScriptureAction::Present(d)) = act {
-                        let auto_present = st.config.auto_present && should_auto_present(d.confidence, &mode);
-                        let ev = json!({
-                            "type": "scripture",
-                            "reference": d.reference,
-                            "book": d.book,
-                            "chapter": d.chapter,
-                            "verse": d.verse,
-                            "endVerse": d.end_verse,
-                            "kind": d.kind,
-                            "confidence": d.confidence,
-                            "autoPresent": auto_present,
-                            "verseText": d.verse_text,
-                        });
-                        st.stt.bus.emit(ev.clone());
-                        if let Some(ref ws) = st.ws {
-                            ws.broadcast("ai_scripture", ev);
-                        }
-                        st.detections.push_front(d);
-                        while st.detections.len() > 25 {
-                            st.detections.pop_back();
-                        }
-                    }
-                });
-                let cfg_snap = shared.lock().unwrap().config.clone();
-                let mut st = shared.lock().unwrap();
-                match st.stt.start(start_req, &cfg_snap, on_seg) {
-                    Ok(()) => json_resp(200, r#"{"ok":true}"#.to_string()),
-                    Err(e) => json_resp(500, json!({ "ok": false, "error": e }).to_string()),
-                }
             }
             (Method::Post, "/stt/pause") | (Method::Post, "/pause") => {
                 shared.lock().unwrap().stt.pause();
@@ -376,25 +508,6 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                     None => json_resp(200, r#"{"ok":true,"detected":null}"#.to_string()),
                 }
             }
-            (Method::Get, "/brain/status") => {
-                let brain = shared.lock().unwrap().brain.clone();
-                json_resp(200, serde_json::to_string(&brain.status()).unwrap())
-            }
-            (Method::Post, "/brain/stop") => {
-                let brain = shared.lock().unwrap().brain.clone();
-                brain.stop();
-                json_resp(200, r#"{"ok":true}"#.to_string())
-            }
-            (Method::Post, "/brain/complete") => {
-                let brain = shared.lock().unwrap().brain.clone();
-                match serde_json::from_str::<BrainCompleteRequest>(&body_str) {
-                    Ok(breq) => match brain.complete(breq) {
-                        Ok((text, model, gpu_layers)) => json_resp(200, json!({ "ok": true, "text": text, "model": model, "gpuLayers": gpu_layers }).to_string()),
-                        Err(e) => json_resp(503, json!({ "ok": false, "error": e }).to_string()),
-                    },
-                    Err(e) => json_resp(400, json!({ "ok": false, "error": e.to_string() }).to_string()),
-                }
-            }
             (Method::Post, "/config") => match serde_json::from_str::<serde_json::Value>(&body_str) {
                 Ok(patch) => {
                     let mut st = shared.lock().unwrap();
@@ -434,7 +547,6 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                 }
                 Err(e) => json_resp(400, json!({ "ok": false, "error": e.to_string() }).to_string()),
             },
-            (Method::Get, "/devices") => json_resp(200, json!({ "devices": list_input_devices() }).to_string()),
             (Method::Get, "/bibles") => {
                 let dir = shared.lock().unwrap().config.bibles_dir.clone();
                 json_resp(200, json!({ "files": BibleIndex::list_fsb_files(&dir) }).to_string())
@@ -450,90 +562,6 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                     ]
                 });
                 json_resp(200, tools.to_string())
-            }
-            (Method::Post, "/mcp/call") => {
-                let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
-                let name = parsed.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                let args = parsed.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match name {
-                    "status" => {
-                        let st = shared.lock().unwrap();
-                        let ss = st.stt.snapshot();
-                        json_resp(200, json!({ "ok": true, "result": { "state": ss.state, "model": ss.model, "bible": st.bible.name, "rss_mb": current_rss_mb(), "freeshow_connected": st.freeshow_connected } }).to_string())
-                    }
-                    "detect_scripture" => {
-                        let text = args.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                        let is_final = args.get("isFinal").and_then(|x| x.as_bool()).unwrap_or(true);
-                        let mut st = shared.lock().unwrap();
-                        let bible = st.bible.clone();
-                        let mode = st.config.auto_present_mode.clone();
-                        match st.scripture_engine.process_text(text, is_final, &bible) {
-                            Some(ScriptureAction::Present(d)) => json_resp(200, json!({ "ok": true, "result": { "detected": d, "autoPresent": should_auto_present(d.confidence, &mode) } }).to_string()),
-                            Some(ScriptureAction::ClearSlide) => json_resp(200, json!({ "ok": true, "result": { "action": "clear" } }).to_string()),
-                            None => json_resp(200, json!({ "ok": true, "result": { "detected": null } }).to_string()),
-                        }
-                    }
-                    "project_scripture" => {
-                        let r = args.get("reference").and_then(|x| x.as_str()).unwrap_or("");
-                        if r.is_empty() {
-                            json_resp(400, json!({ "ok": false, "error": "Missing reference" }).to_string())
-                        } else {
-                            let (url, key, bible_id) = {
-                                let st = shared.lock().unwrap();
-                                (st.config.freeshow_rest_url.clone(), st.config.freeshow_auth_key.clone(), st.config.freeshow_bible_id.clone())
-                            };
-                            let client = FreeShowClient::new(url, key);
-                            match client.start_scripture(r, if bible_id.is_empty() { None } else { Some(&bible_id) }) {
-                                Ok(()) => json_resp(200, json!({ "ok": true, "result": { "projected": r } }).to_string()),
-                                Err(e) => json_resp(502, json!({ "ok": false, "error": e }).to_string()),
-                            }
-                        }
-                    }
-                    "clear_slide" => {
-                        let (url, key) = {
-                            let st = shared.lock().unwrap();
-                            (st.config.freeshow_rest_url.clone(), st.config.freeshow_auth_key.clone())
-                        };
-                        match FreeShowClient::new(url, key).clear_slide() {
-                            Ok(()) => json_resp(200, json!({ "ok": true, "result": { "cleared": true } }).to_string()),
-                            Err(e) => json_resp(502, json!({ "ok": false, "error": e }).to_string()),
-                        }
-                    }
-                    "brain_complete" => {
-                        let brain = shared.lock().unwrap().brain.clone();
-                        match serde_json::from_value::<BrainCompleteRequest>(args) {
-                            Ok(breq) => match brain.complete(breq) {
-                                Ok((text, model, gpu_layers)) => json_resp(200, json!({ "ok": true, "result": { "text": text, "model": model, "gpuLayers": gpu_layers } }).to_string()),
-                                Err(e) => json_resp(503, json!({ "ok": false, "error": e }).to_string()),
-                            },
-                            Err(e) => json_resp(400, json!({ "ok": false, "error": e.to_string() }).to_string()),
-                        }
-                    }
-                    _ => json_resp(404, json!({ "ok": false, "error": format!("Unknown MCP tool: {name}") }).to_string()),
-                }
-            }
-            (Method::Post, "/project") => {
-                let (url, key, bible_id) = {
-                    let st = shared.lock().unwrap();
-                    (
-                        st.config.freeshow_rest_url.clone(),
-                        st.config.freeshow_auth_key.clone(),
-                        st.config.freeshow_bible_id.clone(),
-                    )
-                };
-                let client = FreeShowClient::new(url, key);
-                let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
-                let res = if parsed.get("clear").and_then(|x| x.as_bool()).unwrap_or(false) {
-                    client.clear_slide()
-                } else if let Some(r) = parsed.get("reference").and_then(|x| x.as_str()) {
-                    client.start_scripture(r, if bible_id.is_empty() { None } else { Some(&bible_id) })
-                } else {
-                    Err("Missing reference".to_string())
-                };
-                match res {
-                    Ok(()) => json_resp(200, r#"{"ok":true}"#.to_string()),
-                    Err(e) => json_resp(502, json!({ "ok": false, "error": e }).to_string()),
-                }
             }
             _ => json_resp(404, json!({ "error": "Not found" }).to_string()),
         };

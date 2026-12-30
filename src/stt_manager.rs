@@ -83,12 +83,17 @@ enum ActiveBackend {
 // SAFETY: only accessed from the single STT worker thread.
 unsafe impl Send for ActiveBackend {}
 
+struct CachedTinyAsrModels(String, &'static tinyasr::Models);
+// SAFETY: tinyasr::Models is immutable after load and only opened for sessions sequentially by the STT worker.
+unsafe impl Send for CachedTinyAsrModels {}
+
 pub struct SttManager {
     pub bus: EventBus,
     pub status: Arc<Mutex<SttStatus>>,
-    pcm_tx: Option<SyncSender<Vec<f32>>>,
+    pcm_sink: Arc<Mutex<Option<SyncSender<Vec<f32>>>>>,
     cmd_tx: Option<mpsc::Sender<WorkerCmd>>,
     stop_flag: Option<Arc<AtomicBool>>,
+    tinyasr_cache: Arc<Mutex<Option<CachedTinyAsrModels>>>,
 }
 
 impl SttManager {
@@ -103,22 +108,30 @@ impl SttManager {
                 ewma_rtf: 0.0,
                 last_error: None,
             })),
-            pcm_tx: None,
+            pcm_sink: Arc::new(Mutex::new(None)),
             cmd_tx: None,
             stop_flag: None,
+            tinyasr_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn audio_sink(&self) -> Arc<Mutex<Option<SyncSender<Vec<f32>>>>> {
+        self.pcm_sink.clone()
     }
 
     pub fn snapshot(&self) -> SttStatus {
         self.status.lock().unwrap().clone()
     }
 
+    #[allow(dead_code)]
     pub fn push_audio(&self, samples: Vec<f32>) {
         if samples.is_empty() {
             return;
         }
-        if let Some(ref tx) = self.pcm_tx {
-            let _ = tx.try_send(samples);
+        if let Ok(guard) = self.pcm_sink.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.try_send(samples);
+            }
         }
     }
 
@@ -165,7 +178,9 @@ impl SttManager {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(WorkerCmd::Stop);
         }
-        self.pcm_tx = None;
+        if let Ok(mut guard) = self.pcm_sink.lock() {
+            *guard = None;
+        }
         let mut st = self.status.lock().unwrap();
         st.state = "idle".to_string();
         st.vad_state = "listening".to_string();
@@ -214,6 +229,7 @@ impl SttManager {
         }
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let tinyasr_cache = self.tinyasr_cache.clone();
 
         thread::spawn(move || {
             let model_dir = match model_dir_for(&model_id) {
@@ -226,23 +242,40 @@ impl SttManager {
 
             let mut tinyasr_models_box: Option<&'static tinyasr::Models> = None;
             let mut backend = match model_id.as_str() {
-                "tinyasr-en" => match load_tinyasr_models(&cfg_clone.model_dir, threads) {
-                    Ok(m) => {
-                        let leaked: &'static tinyasr::Models = Box::leak(Box::new(m));
-                        tinyasr_models_box = Some(leaked);
-                        match open_tinyasr_session(leaked, &cfg_clone) {
-                            Ok(s) => ActiveBackend::TinyAsr(s),
-                            Err(e) => {
-                                let _ = ready_tx.send(Err(e));
-                                return;
+                "tinyasr-en" => {
+                    let cached = {
+                        let guard = tinyasr_cache.lock().unwrap();
+                        guard
+                            .as_ref()
+                            .filter(|c| c.0 == cfg_clone.model_dir)
+                            .map(|c| c.1)
+                    };
+                    let loaded_res = match cached {
+                        Some(m) => Ok(m),
+                        None => load_tinyasr_models(&cfg_clone.model_dir, threads).map(|m| {
+                            let leaked: &'static tinyasr::Models = Box::leak(Box::new(m));
+                            *tinyasr_cache.lock().unwrap() =
+                                Some(CachedTinyAsrModels(cfg_clone.model_dir.clone(), leaked));
+                            leaked
+                        }),
+                    };
+                    match loaded_res {
+                        Ok(leaked) => {
+                            tinyasr_models_box = Some(leaked);
+                            match open_tinyasr_session(leaked, &cfg_clone) {
+                                Ok(s) => ActiveBackend::TinyAsr(s),
+                                Err(e) => {
+                                    let _ = ready_tx.send(Err(e));
+                                    return;
+                                }
                             }
                         }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
                     }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                },
+                }
                 "peel-listen-1" => match SherpaOfflineEngine::load(&model_dir, "transducer", 2, true) {
                     Ok(e) => ActiveBackend::Sherpa(e),
                     Err(e) => {
@@ -552,7 +585,9 @@ impl SttManager {
 
         match ready_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => {
-                self.pcm_tx = Some(pcm_tx);
+                if let Ok(mut guard) = self.pcm_sink.lock() {
+                    *guard = Some(pcm_tx);
+                }
                 self.cmd_tx = Some(cmd_tx);
                 self.stop_flag = Some(stop_flag);
                 Ok(())

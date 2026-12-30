@@ -203,10 +203,14 @@ impl SessionHygiene {
         self.last_speech_at = Instant::now();
     }
 
+    pub fn should_commit_recycle(&self) -> bool {
+        self.created_at.elapsed() > Duration::from_secs(75)
+    }
+
     pub fn should_quiet_recycle(&self, has_open_partial: bool) -> bool {
         !has_open_partial
-            && self.created_at.elapsed() > Duration::from_secs(180)
-            && self.last_speech_at.elapsed() > Duration::from_millis(3500)
+            && self.created_at.elapsed() > Duration::from_secs(60)
+            && self.last_speech_at.elapsed() > Duration::from_millis(1500)
     }
 
     pub fn reset(&mut self) {

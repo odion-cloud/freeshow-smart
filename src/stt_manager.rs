@@ -416,38 +416,61 @@ impl SttManager {
 
                 if let ActiveBackend::TinyAsr(ref mut session) = backend {
                     if !chunk.is_empty() {
-                        let t0 = Instant::now();
-                        let ev = session.push(&chunk);
-                        let dt = t0.elapsed().as_secs_f32();
-                        let audio_s = chunk.len() as f32 / SAMPLE_RATE as f32;
-                        if audio_s > 0.0 {
-                            if let Ok(mut st) = status.lock() {
-                                st.ewma_rtf = 0.85 * st.ewma_rtf + 0.15 * (dt / audio_s);
+                        // Drain stale backlog keeping only the newest ~0.6s so TinyASR stays locked to live speech
+                        let mut batch = vec![chunk];
+                        while let Ok(next) = pcm_rx.try_recv() {
+                            batch.push(next);
+                        }
+                        if batch.len() > 6 {
+                            let skip = batch.len() - 6;
+                            batch.drain(..skip);
+                        }
+
+                        let mut last_had_partial = false;
+                        let mut committed_any = false;
+                        for piece in batch {
+                            if piece.is_empty() {
+                                continue;
+                            }
+                            let t0 = Instant::now();
+                            let ev = session.push(&piece);
+                            let dt = t0.elapsed().as_secs_f32();
+                            let audio_s = piece.len() as f32 / SAMPLE_RATE as f32;
+                            if audio_s > 0.0 {
+                                if let Ok(mut st) = status.lock() {
+                                    st.ewma_rtf = 0.85 * st.ewma_rtf + 0.15 * (dt / audio_s);
+                                }
+                            }
+                            let (finals, partial) = extract_text_events(&ev);
+                            last_had_partial = partial.is_some();
+                            if let Some(p) = partial {
+                                hygiene.mark_speech();
+                                emit_vad("speaking", &mut last_vad);
+                                let clean = filter_hallucinations(&p, strict_en, 500, false);
+                                bus.emit(json!({ "type": "interim", "text": clean }));
+                            }
+                            for line in finals {
+                                committed_any = true;
+                                hygiene.mark_speech();
+                                let clean = filter_hallucinations(&line, strict_en, 1500, false);
+                                if !clean.is_empty() {
+                                    bus.emit(json!({
+                                        "type": "transcript",
+                                        "text": clean,
+                                        "utteranceEnd": true,
+                                        "language": language
+                                    }));
+                                    on_segment(clean, true);
+                                }
+                                bus.emit(json!({ "type": "interim", "text": "" }));
+                                emit_vad("listening", &mut last_vad);
                             }
                         }
-                        let (finals, partial) = extract_text_events(&ev);
-                        if let Some(p) = partial {
-                            hygiene.mark_speech();
-                            emit_vad("speaking", &mut last_vad);
-                            let clean = filter_hallucinations(&p, strict_en, 500, false);
-                            bus.emit(json!({ "type": "interim", "text": clean }));
-                        }
-                        for line in finals {
-                            hygiene.mark_speech();
-                            let clean = filter_hallucinations(&line, strict_en, 1500, false);
-                            if !clean.is_empty() {
-                                bus.emit(json!({
-                                    "type": "transcript",
-                                    "text": clean,
-                                    "utteranceEnd": true,
-                                    "language": language
-                                }));
-                                on_segment(clean, true);
-                            }
-                            bus.emit(json!({ "type": "interim", "text": "" }));
-                            emit_vad("listening", &mut last_vad);
-                        }
-                        if hygiene.should_quiet_recycle(false) {
+
+                        // Recycle TinyASR session right after commit (~75s) or quiet pause (~60s) to keep RAM & speed flat across hours
+                        let should_recycle = (committed_any && hygiene.should_commit_recycle())
+                            || hygiene.should_quiet_recycle(last_had_partial);
+                        if should_recycle {
                             if let Some(m) = tinyasr_models_box {
                                 if let Ok(fresh) = open_tinyasr_session(m, &cfg_clone) {
                                     *session = fresh;

@@ -16,6 +16,8 @@
     import { translateText } from "../../../utils/language"
     import { audioLevelStore, resolveAudioCaptureSources, resolveSttVariant, SpeechToText } from "../../stt/stt"
     import { PastorVoiceLock } from "../../stt/voiceLock"
+    import { resetLocalBrainAvailability } from "../../llm/llmManager"
+    import { llmSession } from "../../llm/llmSession"
     import Slider from "../../../components/inputs/Slider.svelte"
     import LlmOptions from "../popups/LlmOptions.svelte"
     import AutoScriptureOptions from "./AutoScriptureOptions.svelte"
@@ -149,6 +151,24 @@
         { value: "mic", label: "Pulpit / Headset Mic" },
         { value: "soundboard", label: "Direct Soundboard / Mixer" }
     ]
+
+    $: brainEnabled = ($ai.llm?.provider || "none") !== "none"
+
+    function toggleBrainEnabled(enabled: boolean) {
+        if (!enabled) {
+            ai.update((a) => ({ ...a, llm: { ...(a.llm || {}), provider: "none" } }))
+            void llmSession.refreshConfig()
+            void requestMain(Main.AI_SETUP, { action: "stop_brain", engineId: "local_llama" }).catch(() => {})
+            newToast("AI Brain disabled (0 MB RAM — using fast local notes)")
+        } else {
+            resetLocalBrainAvailability()
+            ai.update((a) => ({
+                ...a,
+                llm: { ...(a.llm || {}), provider: "local_llama", model: a.llm?.model || "brain-lfm25-350m" }
+            }))
+            void llmSession.refreshConfig()
+        }
+    }
 
     const superSmartModeOptions = [
         { value: "guide", label: "Guide Only (Read-Only Highlights)" },
@@ -671,7 +691,10 @@
     <AutoScriptureOptions />
 
     <Title label="Summary Notes & Local Brain" icon="notes" />
-    <LlmOptions />
+    <MaterialToggleSwitch label="Enable AI Brain (Local / Cloud LLM)" checked={brainEnabled} on:change={(e) => toggleBrainEnabled(e.detail)} />
+    {#if brainEnabled}
+        <LlmOptions />
+    {/if}
     <MaterialToggleSwitch label="Auto-Update Summary Notes Live" checked={$ai.autoNotes !== false} on:change={(e) => updateRoot("autoNotes", e.detail)} />
 
     <Title label="Super Smart Operator" icon="ai" />

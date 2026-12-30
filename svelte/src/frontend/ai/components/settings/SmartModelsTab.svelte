@@ -266,6 +266,16 @@
         if (notify) newToast(`Active Brain model: ${entry.title}`)
     }
 
+    function disableBrainModel() {
+        ai.update((a) => ({
+            ...a,
+            llm: { ...(a.llm || {}), provider: "none" }
+        }))
+        void llmSession.refreshConfig()
+        void requestMain(Main.AI_SETUP, { action: "stop_brain", engineId: "local_llama" }).catch(() => {})
+        newToast("Local Brain disabled")
+    }
+
     function computePct(dl?: { progress: number; total: number }): number {
         if (!dl || !dl.total || dl.total <= 0) return 0
         return Math.min(100, Math.max(0, Math.floor((dl.progress / dl.total) * 100)))
@@ -429,6 +439,9 @@
                     <MaterialButton icon="close" style="border-radius: 0;" title="Cancel download" on:click={() => cancelDownload(entry)} />
                 {:else if ready}
                     {#if isActive}
+                        <MaterialButton variant="outlined" style="border-radius: 0;" title="Unload and disable Local Brain" on:click={disableBrainModel}>
+                            Disable
+                        </MaterialButton>
                         <MaterialButton variant="contained" style="border-radius: 0;" disabled>
                             Active
                         </MaterialButton>

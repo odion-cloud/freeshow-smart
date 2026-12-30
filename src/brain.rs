@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::default_bin_dir;
 
-const IDLE_SHUTDOWN: Duration = Duration::from_secs(10 * 60);
+const IDLE_SHUTDOWN: Duration = Duration::from_secs(3 * 60);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
 const DEFAULT_BRAIN_ORDER: &[&str] = &["brain-lfm25-350m", "brain-qwen3-06b", "brain-qwen25-05b"];
 
@@ -189,7 +189,7 @@ impl BrainManager {
         } else {
             (cores / 4).clamp(1, 2)
         };
-        let ctx_size = if gpu_layers > 0 { "4096" } else { "2048" };
+        let ctx_size = if gpu_layers > 0 { "3072" } else { "1536" };
 
         let mut cmd = Command::new(exe);
         cmd.current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
@@ -355,3 +355,4 @@ mod tests {
         assert_eq!(strip_think_tags("  hello  "), "hello");
     }
 }
+

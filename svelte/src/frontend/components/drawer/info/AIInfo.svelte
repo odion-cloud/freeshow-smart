@@ -123,10 +123,9 @@
 
     async function toggleListening() {
         if (!isEnabled || isStarting) return
-        if (isListening) {
-            SpeechToText.pause()
-        } else if (isPaused) {
-            await SpeechToText.resume()
+        if (isListening || isPaused) {
+            sttTempDisabled.set(true)
+            SpeechToText.disable()
         } else {
             sttTempDisabled.set(false)
             await SpeechToText.enable()
@@ -210,12 +209,9 @@
 
             <div class="status-actions">
                 {#if isEnabled}
-                    <MaterialButton variant={isListening ? "outlined" : "contained"} icon={isListening ? "pause" : "microphone"} style="flex: 1; border-radius: 0;" disabled={isStarting} on:click={toggleListening}>
-                        {isStarting ? "Loading..." : isListening ? "Pause" : isPaused ? "Resume" : "Start Listening"}
+                    <MaterialButton variant={isListening ? "outlined" : "contained"} icon={isListening || isPaused ? "stop" : "microphone"} style="flex: 1; border-radius: 0;" disabled={isStarting} on:click={toggleListening}>
+                        {isStarting ? "Loading..." : isListening || isPaused ? "Stop" : "Start Listening"}
                     </MaterialButton>
-                    {#if isListening || isPaused}
-                        <MaterialButton variant="outlined" icon="stop" style="border-radius: 0;" title="Stop engine completely" on:click={stopListening} />
-                    {/if}
                     {#if $aiCanRevertAutoPlay}
                         <MaterialButton variant="outlined" icon="undo" style="border-radius: 0;" title="Revert last auto-played slide ({$aiLastProjectedRef || 'Alt+Z'})" on:click={() => AiManager.revertLastAutoPlay()}>
                             Revert (Alt+Z)

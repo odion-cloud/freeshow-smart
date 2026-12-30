@@ -90,10 +90,10 @@ fn quote_tokens(text: &str) -> Vec<String> {
 pub fn should_auto_present(confidence: u8, mode: &str) -> bool {
     match mode {
         "ask" => false,
-        "highest" => confidence > 95,
-        "high" => confidence > 75,
-        "medium" => confidence > 50,
-        _ => confidence > 75,
+        "highest" => confidence >= 95,
+        "high" => confidence >= 75,
+        "medium" => confidence >= 50,
+        _ => confidence >= 75,
     }
 }
 
@@ -539,14 +539,24 @@ pub fn normalize_for_scripture(raw: &str) -> String {
         s = re.replace_all(&s, *rep).into_owned();
     }
 
-    // 2b. Spoken "oh"/"o"/"zero" 3-digit hundreds ("1 O 3" -> "103", "one oh three" -> "103", "one zero five" -> "105")
-    static RE_OH_HUNDRED: OnceLock<Regex> = OnceLock::new();
-    let re_oh = RE_OH_HUNDRED.get_or_init(|| {
-        Regex::new(r"(?i)\b(one|1)\s+(?:oh|o|zero|0)\s+(one|two|three|four|five|six|seven|eight|nine|[1-9])\b").unwrap()
+    // 2b. Spoken & fused "oh"/"o"/"zero" 3-digit hundreds ("1 O 3", "1 o3", "1 03", "1o3", "one oh three" -> "103")
+    static RE_OH_HUNDRED_DIGIT: OnceLock<Regex> = OnceLock::new();
+    static RE_OH_HUNDRED_WORD: OnceLock<Regex> = OnceLock::new();
+    let re_oh_d = RE_OH_HUNDRED_DIGIT.get_or_init(|| {
+        Regex::new(r"(?i)\b(one|1)\s*(?:oh|o|zero|0)\s*([1-9])\b").unwrap()
     });
-    s = re_oh
+    s = re_oh_d
         .replace_all(&s, |caps: &regex::Captures| {
-            let n = caps[2].parse::<u32>().ok().or_else(|| word_to_num(&caps[2].to_lowercase())).unwrap_or(0);
+            let n = caps[2].parse::<u32>().unwrap_or(0);
+            format!("{}", 100 + n)
+        })
+        .into_owned();
+    let re_oh_w = RE_OH_HUNDRED_WORD.get_or_init(|| {
+        Regex::new(r"(?i)\b(one|1)\s+(?:oh|o|zero|0)\s+(one|two|three|four|five|six|seven|eight|nine)\b").unwrap()
+    });
+    s = re_oh_w
+        .replace_all(&s, |caps: &regex::Captures| {
+            let n = word_to_num(&caps[2].to_lowercase()).unwrap_or(0);
             format!("{}", 100 + n)
         })
         .into_owned();
@@ -1122,7 +1132,20 @@ mod tests {
             _ => panic!("BM25 quote match Psalm 46:1 failed"),
         }
 
+        // Fused TinyASR / accented variants: "psalm 1 o3 verse 1", "psalm 1 03 verse 3", "1o3"
+        let mut e6 = ScriptureEngine::new(1);
+        match e6.process_text("psalm 1 o3 verse 1", true, &bible) {
+            Some(ScriptureAction::Present(d)) => assert_eq!(d.reference, "Psalm 103:1"),
+            _ => panic!("fused psalm 1 o3 verse 1 failed"),
+        }
+        let mut e7 = ScriptureEngine::new(1);
+        match e7.process_text("psalm 1 03 verse 3", true, &bible) {
+            Some(ScriptureAction::Present(d)) => assert_eq!(d.reference, "Psalm 103:3"),
+            _ => panic!("fused psalm 1 03 verse 3 failed"),
+        }
+
         assert!(should_auto_present(98, "highest"));
+        assert!(should_auto_present(95, "highest"));
         assert!(!should_auto_present(85, "highest"));
         assert!(should_auto_present(85, "high"));
         assert!(!should_auto_present(85, "ask"));

@@ -29,6 +29,8 @@ pub struct StartSttRequest {
     pub strict_english_guard: Option<bool>,
     pub threads: Option<usize>,
     pub use_mic: Option<bool>,
+    pub auto_present_mode: Option<String>,
+    pub bible_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -312,10 +314,17 @@ impl SttManager {
                     match cmd {
                         WorkerCmd::Pause => {
                             paused = true;
+                            while pcm_rx.try_recv().is_ok() {}
                             segmenter.reset();
                             queue.clear();
                             last_partial_samples = 0;
                             prev_partial_words.clear();
+                            if let (ActiveBackend::TinyAsr(ref mut s), Some(m)) = (&mut backend, tinyasr_models_box) {
+                                if let Ok(fresh) = open_tinyasr_session(m, &cfg_clone) {
+                                    *s = fresh;
+                                }
+                            }
+                            hygiene.reset();
                             emit_vad("listening", &mut last_vad);
                         }
                         WorkerCmd::Resume => {
@@ -446,6 +455,9 @@ impl SttManager {
                                 ActiveBackend::TinyAsr(_) => Ok(String::new()),
                             };
                             if let Ok(raw) = partial_res {
+                                if stop_clone.load(Ordering::Relaxed) || paused {
+                                    continue;
+                                }
                                 let clean = filter_hallucinations(&raw, strict_en, segmenter.current_duration_ms(), false);
                                 if !clean.is_empty() {
                                     let words: Vec<String> = clean.split_whitespace().map(str::to_string).collect();
@@ -467,6 +479,7 @@ impl SttManager {
                                     on_segment(clean, false);
                                 }
                             }
+                            drop(prepared);
                         }
                     }
                 }
@@ -497,22 +510,29 @@ impl SttManager {
                             st.ewma_rtf = 0.75 * st.ewma_rtf + 0.25 * (dt / audio_s);
                         }
                     }
+                    let start_ms = (job.start_sample * 1000) / SAMPLE_RATE as u64;
+                    let end_ms = (job.end_sample * 1000) / SAMPLE_RATE as u64;
+                    let forced = job.forced;
+                    let low_rms = job.low_rms;
+                    // Flush decoded audio buffers immediately after inference so RAM stays flat across multi-hour sermons
+                    drop(prepared);
+                    if stop_clone.load(Ordering::Relaxed) || paused {
+                        continue;
+                    }
                     match decoded {
                         Ok(raw) => {
-                            let clean = filter_hallucinations(&raw, strict_en, dur_ms, job.low_rms);
+                            let clean = filter_hallucinations(&raw, strict_en, dur_ms, low_rms);
                             if !clean.is_empty() {
-                                let start_ms = (job.start_sample * 1000) / SAMPLE_RATE as u64;
-                                let end_ms = (job.end_sample * 1000) / SAMPLE_RATE as u64;
                                 bus.emit(json!({
                                     "type": "transcript",
                                     "text": clean,
                                     "startMs": start_ms,
                                     "endMs": end_ms,
-                                    "utteranceEnd": !job.forced,
-                                    "lowRms": job.low_rms,
+                                    "utteranceEnd": !forced,
+                                    "lowRms": low_rms,
                                     "language": language
                                 }));
-                                on_segment(clean, !job.forced);
+                                on_segment(clean, !forced);
                             }
                         }
                         Err(e) => {

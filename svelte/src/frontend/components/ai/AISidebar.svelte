@@ -105,10 +105,10 @@
     async function toggleAssistant() {
         if (!isEnabled || isStarting) return
 
-        if (isListening) {
-            SpeechToText.pause()
-        } else if (isPaused) {
-            await SpeechToText.resume()
+        if (isListening || isPaused) {
+            sttTempDisabled.set(true)
+            SpeechToText.disable()
+            addAiActivityLog("info", "stt", "Listening stopped & audio buffers flushed.")
         } else {
             sttTempDisabled.set(false)
             const res = await SpeechToText.enable()

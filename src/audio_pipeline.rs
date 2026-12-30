@@ -320,8 +320,11 @@ impl LiveSegmenter {
 
     pub fn reset(&mut self) {
         self.pending.clear();
+        self.pending.shrink_to(0);
         self.pre_roll.clear();
+        self.pre_roll.shrink_to(0);
         self.current.clear();
+        self.current.shrink_to(0);
         self.speaking = false;
         self.speech_frames = 0;
         self.silence_frames = 0;

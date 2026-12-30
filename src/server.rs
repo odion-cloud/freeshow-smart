@@ -264,6 +264,26 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
             }
             (Method::Post, "/stt/start") | (Method::Post, "/start") => {
                 let start_req: StartSttRequest = serde_json::from_str(&body_str).unwrap_or_default();
+                {
+                    let mut st = shared.lock().unwrap();
+                    let mut changed = false;
+                    if let Some(ref mode) = start_req.auto_present_mode {
+                        if matches!(mode.as_str(), "ask" | "highest" | "high" | "medium") {
+                            st.config.auto_present_mode = mode.clone();
+                            changed = true;
+                        }
+                    }
+                    if let Some(ref bf) = start_req.bible_file {
+                        if !bf.trim().is_empty() && st.config.bible_file != *bf {
+                            st.config.bible_file = bf.clone();
+                            st.bible = load_active_bible(&st.config);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = st.config.save();
+                    }
+                }
                 let cb_shared = shared.clone();
                 let on_seg = Arc::new(move |text: String, is_final: bool| {
                     let mut st = cb_shared.lock().unwrap();
@@ -418,6 +438,79 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
             (Method::Get, "/bibles") => {
                 let dir = shared.lock().unwrap().config.bibles_dir.clone();
                 json_resp(200, json!({ "files": BibleIndex::list_fsb_files(&dir) }).to_string())
+            }
+            (Method::Get, "/mcp/tools") => {
+                let tools = json!({
+                    "tools": [
+                        { "name": "status", "description": "Get live FreeShow Smart STT/Bible/Brain/RSS status", "inputSchema": { "type": "object", "properties": {} } },
+                        { "name": "detect_scripture", "description": "Parse and BM25-match a Bible reference from spoken text", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "isFinal": { "type": "boolean" } }, "required": ["text"] } },
+                        { "name": "project_scripture", "description": "Project a scripture reference immediately via FreeShow REST API", "inputSchema": { "type": "object", "properties": { "reference": { "type": "string" } }, "required": ["reference"] } },
+                        { "name": "clear_slide", "description": "Clear the active FreeShow output slide", "inputSchema": { "type": "object", "properties": {} } },
+                        { "name": "brain_complete", "description": "Run local LFM2.5-350M/Qwen completion with optional JSON schema", "inputSchema": { "type": "object", "properties": { "prompt": { "type": "string" }, "systemPrompt": { "type": "string" }, "model": { "type": "string" } }, "required": ["prompt"] } }
+                    ]
+                });
+                json_resp(200, tools.to_string())
+            }
+            (Method::Post, "/mcp/call") => {
+                let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
+                let name = parsed.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                let args = parsed.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match name {
+                    "status" => {
+                        let st = shared.lock().unwrap();
+                        let ss = st.stt.snapshot();
+                        json_resp(200, json!({ "ok": true, "result": { "state": ss.state, "model": ss.model, "bible": st.bible.name, "rss_mb": current_rss_mb(), "freeshow_connected": st.freeshow_connected } }).to_string())
+                    }
+                    "detect_scripture" => {
+                        let text = args.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                        let is_final = args.get("isFinal").and_then(|x| x.as_bool()).unwrap_or(true);
+                        let mut st = shared.lock().unwrap();
+                        let bible = st.bible.clone();
+                        let mode = st.config.auto_present_mode.clone();
+                        match st.scripture_engine.process_text(text, is_final, &bible) {
+                            Some(ScriptureAction::Present(d)) => json_resp(200, json!({ "ok": true, "result": { "detected": d, "autoPresent": should_auto_present(d.confidence, &mode) } }).to_string()),
+                            Some(ScriptureAction::ClearSlide) => json_resp(200, json!({ "ok": true, "result": { "action": "clear" } }).to_string()),
+                            None => json_resp(200, json!({ "ok": true, "result": { "detected": null } }).to_string()),
+                        }
+                    }
+                    "project_scripture" => {
+                        let r = args.get("reference").and_then(|x| x.as_str()).unwrap_or("");
+                        if r.is_empty() {
+                            json_resp(400, json!({ "ok": false, "error": "Missing reference" }).to_string())
+                        } else {
+                            let (url, key, bible_id) = {
+                                let st = shared.lock().unwrap();
+                                (st.config.freeshow_rest_url.clone(), st.config.freeshow_auth_key.clone(), st.config.freeshow_bible_id.clone())
+                            };
+                            let client = FreeShowClient::new(url, key);
+                            match client.start_scripture(r, if bible_id.is_empty() { None } else { Some(&bible_id) }) {
+                                Ok(()) => json_resp(200, json!({ "ok": true, "result": { "projected": r } }).to_string()),
+                                Err(e) => json_resp(502, json!({ "ok": false, "error": e }).to_string()),
+                            }
+                        }
+                    }
+                    "clear_slide" => {
+                        let (url, key) = {
+                            let st = shared.lock().unwrap();
+                            (st.config.freeshow_rest_url.clone(), st.config.freeshow_auth_key.clone())
+                        };
+                        match FreeShowClient::new(url, key).clear_slide() {
+                            Ok(()) => json_resp(200, json!({ "ok": true, "result": { "cleared": true } }).to_string()),
+                            Err(e) => json_resp(502, json!({ "ok": false, "error": e }).to_string()),
+                        }
+                    }
+                    "brain_complete" => {
+                        let brain = shared.lock().unwrap().brain.clone();
+                        match serde_json::from_value::<BrainCompleteRequest>(args) {
+                            Ok(breq) => match brain.complete(breq) {
+                                Ok((text, model, gpu_layers)) => json_resp(200, json!({ "ok": true, "result": { "text": text, "model": model, "gpuLayers": gpu_layers } }).to_string()),
+                                Err(e) => json_resp(503, json!({ "ok": false, "error": e }).to_string()),
+                            },
+                            Err(e) => json_resp(400, json!({ "ok": false, "error": e.to_string() }).to_string()),
+                        }
+                    }
+                    _ => json_resp(404, json!({ "ok": false, "error": format!("Unknown MCP tool: {name}") }).to_string()),
+                }
             }
             (Method::Post, "/project") => {
                 let (url, key, bible_id) = {

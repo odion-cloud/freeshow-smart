@@ -127,10 +127,10 @@
             tierRank: 5
         },
         {
-            id: "brain-qwen25-05b",
-            title: "Qwen 2.5 0.5B Instruct (Tiny Brain GGUF)",
-            subtitle: "Recommended fast offline Brain for live WSF sermon outline notes, typo cleanup, and point extraction.",
-            sizeLabel: "491 MB",
+            id: "brain-lfm25-350m",
+            title: "LiquidAI LFM2.5 350M Instruct (Recommended Fast Brain GGUF)",
+            subtitle: "229 MB hybrid CPU/GPU Brain (32K ctx) — best speed & JSON tool-calling for live repair, commands & sermon outlines.",
+            sizeLabel: "229 MB",
             group: "brain",
             tierRank: 1
         },
@@ -141,6 +141,14 @@
             sizeLabel: "397 MB",
             group: "brain",
             tierRank: 2
+        },
+        {
+            id: "brain-qwen25-05b",
+            title: "Qwen 2.5 0.5B Instruct (Tiny Brain GGUF)",
+            subtitle: "Fast offline Brain for live WSF sermon outline notes, typo cleanup, and point extraction.",
+            sizeLabel: "491 MB",
+            group: "brain",
+            tierRank: 3
         }
     ]
 

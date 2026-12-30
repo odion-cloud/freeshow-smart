@@ -5,6 +5,7 @@
     import { Main } from "../../../types/IPC/Main"
     import { requestMain } from "../../IPC/main"
     import { AiManager } from "../../ai/manager/AiManager"
+    import { ChatAction } from "../../ai/manager/ChatAction"
     import RichNoteEditor from "../../ai/notes/RichNoteEditor.svelte"
     import {
         copyNoteCardAsImage,
@@ -148,6 +149,27 @@
             newToast(`Added ${added} polished point${added > 1 ? "s" : ""} to Detection Queue`)
         }
     }
+
+    function createShowFromSummary() {
+        const doc = $summaryNote
+        if (!doc || !doc.sections?.length) return
+        const points = doc.sections.flatMap((sec) => {
+            const out: Array<{ text: string; scriptures?: string[] }> = []
+            if (sec.bullets?.length) {
+                for (const b of sec.bullets) out.push({ text: b, scriptures: sec.scriptures })
+            } else if (sec.paragraphs?.length) {
+                out.push({ text: sec.paragraphs[0], scriptures: sec.scriptures })
+            }
+            return out
+        }).filter((p) => p.text?.trim())
+        if (!points.length) {
+            newToast("No sermon points to create a show from yet")
+            return
+        }
+        const title = doc.title || "Sermon Study Notes"
+        ChatAction.upsertLiveSermonPointsShow(title, points.slice(0, 12))
+        newToast(`Created/updated Show: ${title}`)
+    }
 </script>
 
 <main class="notes-workspace" in:fade={{ duration: 150 }}>
@@ -166,6 +188,9 @@
             </MaterialButton>
             <MaterialButton icon="refresh" style="border-radius: 0;" title="Format entire sermon transcript into structured notes (works offline too)" disabled={!noteSourceText || isGenerating} on:click={() => refreshNotes(true)}>
                 {isGenerating ? "Formatting..." : "Format"}
+            </MaterialButton>
+            <MaterialButton icon="shows" style="border-radius: 0;" title="Create a FreeShow Show from these summary notes" disabled={!$summaryNote || !$summaryNote.sections?.length} on:click={createShowFromSummary}>
+                Create Show
             </MaterialButton>
             <MaterialButton icon="save" style="border-radius: 0;" title="Save notes to Documents/FreeShow/Notes" disabled={!noteHtml && !$summaryNote && !noteSourceText} on:click={saveNoteToDocuments} />
             <MaterialButton icon="copy" style="border-radius: 0;" title="Copy entire note as text" disabled={!noteHtml && !$summaryNote} on:click={copyWholeNoteText} />

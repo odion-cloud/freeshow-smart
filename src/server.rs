@@ -217,7 +217,7 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
             let _ = req.as_reader().read_to_string(&mut body_str);
         }
 
-        // Dispatch potentially blocking/slow routes onto dedicated worker threads so /stt/audio always responds in <1ms!
+        // Dispatch potentially blocking/slow routes onto dedicated worker threads so /stt/audio and /health always respond in <1ms!
         if matches!(
             (&method, url_path.as_str()),
             (Method::Get, "/brain/status")
@@ -227,6 +227,8 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                 | (Method::Post, "/project")
                 | (Method::Post, "/stt/start")
                 | (Method::Post, "/start")
+                | (Method::Post, "/stt/stop")
+                | (Method::Post, "/stop")
                 | (Method::Get, "/devices")
         ) {
             let shared_t = shared.clone();
@@ -410,6 +412,10 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                             Err(e) => json_resp(500, json!({ "ok": false, "error": e }).to_string()),
                         }
                     }
+                    (Method::Post, "/stt/stop") | (Method::Post, "/stop") => {
+                        stt_t.lock().unwrap().stop();
+                        json_resp(200, r#"{"ok":true}"#.to_string())
+                    }
                     _ => json_resp(404, json!({ "error": "Not found" }).to_string()),
                 };
                 let _ = req.respond(resp);
@@ -474,10 +480,6 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
             }
             (Method::Post, "/stt/flush") => {
                 stt_mgr.lock().unwrap().flush();
-                json_resp(200, r#"{"ok":true}"#.to_string())
-            }
-            (Method::Post, "/stt/stop") | (Method::Post, "/stop") => {
-                stt_mgr.lock().unwrap().stop();
                 json_resp(200, r#"{"ok":true}"#.to_string())
             }
             (Method::Post, "/stt/scene") => {

@@ -59,16 +59,8 @@ pub fn join_words(words: &[Word]) -> String {
 
 pub fn load_tinyasr_models(model_dir: &str, threads: usize) -> Result<Models, String> {
     let dir = Path::new(model_dir);
-    let tzf = if dir.join("spark-en.tzf").is_file() {
-        dir.join("spark-en.tzf")
-    } else {
-        dir.join("en-ru-uk.tzf")
-    };
-    let vad = if dir.join("silero_vad.onnx").is_file() {
-        dir.join("silero_vad.onnx")
-    } else {
-        crate::config::default_bin_dir().join("stt-models/tinyasr-en/silero_vad.onnx")
-    };
+    let tzf = dir.join("en-ru-uk.tzf");
+    let vad = dir.join("silero_vad.onnx");
     if !tzf.exists() {
         return Err(format!("Missing TinyASR model file: {}", tzf.display()));
     }
@@ -103,8 +95,8 @@ pub fn open_tinyasr_session<'m>(
     models: &'m Models,
     cfg: &DaemonConfig,
 ) -> Result<Session<'m>, String> {
-    // low_cpu=true uses fast greedy (beam=1) for mid-sentence refreshes while keeping full beam on sentence-end finals (~6.7x RT)
-    open_tinyasr_session_with_mode(models, cfg, true, cfg.beam.clamp(1, 2))
+    // low_cpu=true keeps mid-sentence live refreshes fast (greedy beam=1) while sentence-end finals use beam>=2 + Bible ContextGraph!
+    open_tinyasr_session_with_mode(models, cfg, true, cfg.beam.max(2).clamp(2, 4))
 }
 
 pub fn open_tinyasr_session_with_mode<'m>(
@@ -120,7 +112,7 @@ pub fn open_tinyasr_session_with_mode<'m>(
         Options {
             clock: Some(Box::new(move || t_start.elapsed().as_secs_f64())),
             decode_rtf: 0.08,
-            beam: beam.clamp(1, 2),
+            beam: beam.clamp(1, 4),
             low_cpu,
         },
     )?;

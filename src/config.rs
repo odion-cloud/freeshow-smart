@@ -92,7 +92,7 @@ impl Default for DaemonConfig {
             voice_isolation: false,
             notes_dir: docs.join("Notes").to_string_lossy().to_string(),
             threads: 2,
-            beam: 1,
+            beam: 2,
             auto_present: true,
             auto_present_mode: "high".to_string(),
             language: "en".to_string(),
@@ -150,7 +150,7 @@ impl DaemonConfig {
             self.language = "en".to_string();
         }
         if self.active_model.trim().is_empty()
-            || matches!(self.active_model.as_str(), "miskal-en" | "kirinki-110m")
+            || matches!(self.active_model.as_str(), "miskal-en" | "kirinki-110m" | "tinyasr-spark-en")
         {
             self.active_model = "tinyasr-en".to_string();
         }

@@ -40,22 +40,12 @@
         {
             id: "tinyasr-en",
             title: "Telegram TinyASR INT4 (Ultra-Light ~80 MB RAM)",
-            subtitle: "35 MB Rust SIMD streaming engine (~80 MB RAM) with built-in Silero VAD & adaptive low-CPU mode.",
+            subtitle: "35 MB Rust SIMD streaming engine (~80 MB RAM) with built-in Silero VAD & beam-2 accuracy.",
             sizeLabel: "38 MB",
             group: "stt",
             variant: "tinyasr-en",
             engineName: "tinyasr",
             tierRank: 2
-        },
-        {
-            id: "tinyasr-spark-en",
-            title: "Spark 2.5 MB EN (TinyASR Ultra-Fast ~40 MB RAM)",
-            subtitle: "2.5 MB Apache-2.0 Zipformer running natively in Rust TinyASR — instant start & lowest CPU/RAM.",
-            sizeLabel: "2.5 MB",
-            group: "stt",
-            variant: "tinyasr-spark-en",
-            engineName: "tinyasr",
-            tierRank: 3
         },
         {
             id: "sherpa-parakeet-v2-en",
@@ -65,7 +55,7 @@
             group: "stt",
             variant: "sherpa-parakeet-v2-en",
             engineName: "sherpa",
-            tierRank: 4
+            tierRank: 3
         },
         {
             id: "cohere-nano-q4",
@@ -75,7 +65,7 @@
             group: "stt",
             variant: "cohere-nano-q4",
             engineName: "tstt",
-            tierRank: 5
+            tierRank: 4
         },
         {
             id: "earshot-nano-q4",
@@ -85,7 +75,7 @@
             group: "stt",
             variant: "earshot-nano-q4",
             engineName: "earshot",
-            tierRank: 6
+            tierRank: 5
         },
         {
             id: "minko-voice-isolation",

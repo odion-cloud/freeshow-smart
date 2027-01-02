@@ -259,12 +259,15 @@
         align-items: center;
         gap: 8px;
         min-width: 0;
+        overflow: hidden;
     }
 
     .view-title {
         font-size: 0.92em;
         font-weight: 700;
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
 
     .word-meta {

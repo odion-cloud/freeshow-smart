@@ -184,10 +184,8 @@ impl SttManager {
         if let Ok(mut guard) = self.pcm_sink.lock() {
             *guard = None;
         }
-        // Cleanly join old worker so rapid restarts never leave competing TinyASR/Sherpa threads burning CPU
-        if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
-        }
+        // Detach old worker instead of blocking HTTP /stt/stop with handle.join() (old worker checks stop_flag and exits cleanly)
+        let _ = self.worker_handle.take();
         let mut st = self.status.lock().unwrap();
         st.state = "idle".to_string();
         st.vad_state = "listening".to_string();
@@ -250,25 +248,20 @@ impl SttManager {
 
             let mut tinyasr_models_box: Option<&'static tinyasr::Models> = None;
             let mut backend = match model_id.as_str() {
-                "tinyasr-en" | "tinyasr-spark-en" => {
-                    let target_dir = if model_id == "tinyasr-spark-en" {
-                        model_dir.to_string_lossy().to_string()
-                    } else {
-                        cfg_clone.model_dir.clone()
-                    };
+                "tinyasr-en" => {
                     let cached = {
                         let guard = tinyasr_cache.lock().unwrap();
                         guard
                             .as_ref()
-                            .filter(|c| c.0 == target_dir)
+                            .filter(|c| c.0 == cfg_clone.model_dir)
                             .map(|c| c.1)
                     };
                     let loaded_res = match cached {
                         Some(m) => Ok(m),
-                        None => load_tinyasr_models(&target_dir, hw_cores.clamp(2, 3)).map(|m| {
+                        None => load_tinyasr_models(&cfg_clone.model_dir, hw_cores.clamp(2, 3)).map(|m| {
                             let leaked: &'static tinyasr::Models = Box::leak(Box::new(m));
                             *tinyasr_cache.lock().unwrap() =
-                                Some(CachedTinyAsrModels(target_dir.clone(), leaked));
+                                Some(CachedTinyAsrModels(cfg_clone.model_dir.clone(), leaked));
                             leaked
                         }),
                     };
@@ -534,8 +527,8 @@ impl SttManager {
                                 bus.emit(json!({ "type": "interim", "text": "" }));
                             }
                             if let Some(m) = tinyasr_models_box {
-                                let beam = if tinyasr_low_cpu { 1 } else { cfg_clone.beam.clamp(1, 2) };
-                                if let Ok(fresh) = open_tinyasr_session_with_mode(m, &cfg_clone, tinyasr_low_cpu, beam) {
+                                let beam = if tinyasr_low_cpu { 2 } else { cfg_clone.beam.max(2).clamp(2, 4) };
+                                if let Ok(fresh) = open_tinyasr_session_with_mode(m, &cfg_clone, true, beam) {
                                     *session = fresh;
                                     hygiene.reset();
                                 }

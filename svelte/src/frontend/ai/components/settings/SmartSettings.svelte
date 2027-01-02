@@ -28,7 +28,7 @@
 
     function engineForVariant(variant: string): string {
         if (variant === "peel-listen-1" || variant.startsWith("sherpa-")) return "sherpa"
-        if (variant === "tinyasr-en") return "tinyasr"
+        if (variant === "tinyasr-en" || variant === "tinyasr-spark-en") return "tinyasr"
         if (variant === "speechmatics-realtime") return "speechmatics"
         if (variant === "assemblyai-v3") return "assemblyai"
         if (variant === "elevenlabs-scribe-live") return "elevenlabs"
@@ -108,6 +108,7 @@
     const modelOptions: { value: SttModelVariant; label: string }[] = [
         { value: "peel-listen-1", label: "Peel Listen 1 (71 MB INT8 — Fast CPU + Beam Search)" },
         { value: "tinyasr-en", label: "Telegram TinyASR INT4 (38 MB — Ultra-Light ~80 MB RAM, Native Rust)" },
+        { value: "tinyasr-spark-en", label: "Spark 2.5 MB EN (TinyASR Ultra-Fast ~40 MB RAM, Native Rust)" },
         { value: "sherpa-parakeet-v2-en", label: "Sherpa Parakeet TDT 0.6B v2 EN (460 MB — High Accuracy CPU)" },
         { value: "cohere-nano-q4", label: "Cohere Transcribe 2 Nano CPU Q4 (257 MB — Accents + Language Lock)" },
         { value: "earshot-nano-q4", label: "Cohere Transcribe 2 Nano WebGPU (272 MB — GPU Accelerated)" },

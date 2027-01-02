@@ -1,6 +1,6 @@
 [package]
 name = "freeshow-smart"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2021"
 description = "Headless native Rust FreeShow Smart backend (Peel Listen 1, TinyASR, Parakeet v2, Local Brain, Scripture Engine, WebSocket Hub) + packaged Svelte Smart components"
 

@@ -147,6 +147,13 @@ fn main() {
         let res = match eng {
             "peel" | "peel-listen-1" => run_bench_sherpa(wav_path, "peel-listen-1", "transducer", true, 3),
             "parakeet" | "sherpa-parakeet-v2-en" => run_bench_sherpa(wav_path, "sherpa-parakeet-v2-en", "nemo_transducer", false, parakeet_threads),
+            "spark" | "tinyasr-spark-en" => {
+                let mut spark_cfg = cfg.clone();
+                if let Some(dir) = models::model_dir_for("tinyasr-spark-en") {
+                    spark_cfg.model_dir = dir.to_string_lossy().to_string();
+                }
+                run_bench_tinyasr(wav_path, &spark_cfg)
+            }
             _ => run_bench_tinyasr(wav_path, &cfg),
         };
         if let Err(e) = res {

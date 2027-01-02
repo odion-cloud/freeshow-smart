@@ -48,6 +48,16 @@
             tierRank: 2
         },
         {
+            id: "tinyasr-spark-en",
+            title: "Spark 2.5 MB EN (TinyASR Ultra-Fast ~40 MB RAM)",
+            subtitle: "2.5 MB Apache-2.0 Zipformer running natively in Rust TinyASR — instant start & lowest CPU/RAM.",
+            sizeLabel: "2.5 MB",
+            group: "stt",
+            variant: "tinyasr-spark-en",
+            engineName: "tinyasr",
+            tierRank: 3
+        },
+        {
             id: "sherpa-parakeet-v2-en",
             title: "Sherpa Parakeet TDT 0.6B v2 EN (INT8)",
             subtitle: "NVIDIA English-only FastConformer TDT (~5.9% WER highest local accuracy, multi-threaded Rust CPU).",
@@ -55,7 +65,7 @@
             group: "stt",
             variant: "sherpa-parakeet-v2-en",
             engineName: "sherpa",
-            tierRank: 3
+            tierRank: 4
         },
         {
             id: "cohere-nano-q4",
@@ -65,7 +75,7 @@
             group: "stt",
             variant: "cohere-nano-q4",
             engineName: "tstt",
-            tierRank: 4
+            tierRank: 5
         },
         {
             id: "earshot-nano-q4",
@@ -75,7 +85,7 @@
             group: "stt",
             variant: "earshot-nano-q4",
             engineName: "earshot",
-            tierRank: 5
+            tierRank: 6
         },
         {
             id: "minko-voice-isolation",

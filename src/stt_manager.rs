@@ -250,20 +250,25 @@ impl SttManager {
 
             let mut tinyasr_models_box: Option<&'static tinyasr::Models> = None;
             let mut backend = match model_id.as_str() {
-                "tinyasr-en" => {
+                "tinyasr-en" | "tinyasr-spark-en" => {
+                    let target_dir = if model_id == "tinyasr-spark-en" {
+                        model_dir.to_string_lossy().to_string()
+                    } else {
+                        cfg_clone.model_dir.clone()
+                    };
                     let cached = {
                         let guard = tinyasr_cache.lock().unwrap();
                         guard
                             .as_ref()
-                            .filter(|c| c.0 == cfg_clone.model_dir)
+                            .filter(|c| c.0 == target_dir)
                             .map(|c| c.1)
                     };
                     let loaded_res = match cached {
                         Some(m) => Ok(m),
-                        None => load_tinyasr_models(&cfg_clone.model_dir, hw_cores.clamp(2, 3)).map(|m| {
+                        None => load_tinyasr_models(&target_dir, hw_cores.clamp(2, 3)).map(|m| {
                             let leaked: &'static tinyasr::Models = Box::leak(Box::new(m));
                             *tinyasr_cache.lock().unwrap() =
-                                Some(CachedTinyAsrModels(cfg_clone.model_dir.clone(), leaked));
+                                Some(CachedTinyAsrModels(target_dir.clone(), leaked));
                             leaked
                         }),
                     };

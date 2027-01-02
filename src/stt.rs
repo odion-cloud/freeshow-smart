@@ -59,8 +59,16 @@ pub fn join_words(words: &[Word]) -> String {
 
 pub fn load_tinyasr_models(model_dir: &str, threads: usize) -> Result<Models, String> {
     let dir = Path::new(model_dir);
-    let tzf = dir.join("en-ru-uk.tzf");
-    let vad = dir.join("silero_vad.onnx");
+    let tzf = if dir.join("spark-en.tzf").is_file() {
+        dir.join("spark-en.tzf")
+    } else {
+        dir.join("en-ru-uk.tzf")
+    };
+    let vad = if dir.join("silero_vad.onnx").is_file() {
+        dir.join("silero_vad.onnx")
+    } else {
+        crate::config::default_bin_dir().join("stt-models/tinyasr-en/silero_vad.onnx")
+    };
     if !tzf.exists() {
         return Err(format!("Missing TinyASR model file: {}", tzf.display()));
     }

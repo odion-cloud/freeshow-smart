@@ -66,7 +66,15 @@
         if (!force && editor.isFocused) return
         if (nextHtml === lastAppliedExternalHtml && !force) return
         lastAppliedExternalHtml = nextHtml
-        editor.commands.setContent(nextHtml || "<p></p>", false)
+        // Do not push automatic live sermon updates into ProseMirror undo history (avoids retaining dozens of full-doc clones)
+        editor
+            .chain()
+            .command(({ tr }) => {
+                tr.setMeta("addToHistory", false)
+                return true
+            })
+            .setContent(nextHtml || "<p></p>", false)
+            .run()
         syncToolbarState()
     }
 
@@ -134,7 +142,7 @@
         editor = new Editor({
             element: editorEl,
             extensions: [
-                StarterKit.configure({ heading: { levels: [1, 2, 3] } }),
+                StarterKit.configure({ heading: { levels: [1, 2, 3] }, history: { depth: 20 } }),
                 Underline,
                 Highlight.configure({ multicolor: false }),
                 Placeholder.configure({

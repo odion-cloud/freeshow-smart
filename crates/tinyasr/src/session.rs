@@ -368,15 +368,16 @@ impl<'m> Session<'m> {
             (Some(a), Some(b)) => b - a,
             _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
         };
-        if !self.skip_stream && x.len() >= SR as usize {
+        if !self.skip_stream && x.len() >= (2 * SR) as usize {
             let rtf = secs / (x.len() as f64 / SR as f64);
-            if rtf > 0.45 {
+            if rtf > 0.65 {
                 self.skip_stream = true;
                 self.stoks.clear();
             }
         }
-        let mult = if self.skip_stream { 1.5 } else if self.opt.low_cpu { 3.0 } else { 2.0 };
-        self.gap = mult * secs * SR as f64;
+        let mult = if self.skip_stream { 1.5 } else if self.opt.low_cpu { 2.5 } else { 2.0 };
+        // Cap re-decode backoff gap at 1.8s so a single transient CPU spike never stalls live captions
+        self.gap = (mult * secs * SR as f64).min(1.8 * SR as f64);
         // output frames are 40 ms = one input frame: back to the original timeline
         let tk: Vec<Token> = tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect();
         let all = words(&self.m.asr.pieces, &tk, 0.0);

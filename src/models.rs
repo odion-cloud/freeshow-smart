@@ -45,8 +45,18 @@ const CURATED_MODELS: &[ModelSpec] = &[
         name: "Telegram TinyASR INT4 (38 MB)",
         group: "stt",
         runtime: "tinyasr",
-        note: "6.7× RT native Rust · ~80 MB RAM · zero renderer lag",
+        note: "Native Rust · ~80 MB RAM · zero renderer lag",
         rel_dir: "stt-models/tinyasr-en",
+        required_files: &[],
+        native_rust: true,
+    },
+    ModelSpec {
+        id: "tinyasr-spark-en",
+        name: "Spark 2.5 MB EN (TinyASR Ultra-Fast)",
+        group: "stt",
+        runtime: "tinyasr",
+        note: "2.5 MB Apache-2.0 Zipformer · <45 MB RAM · fastest native Rust English",
+        rel_dir: "stt-models/tinyasr-spark-en",
         required_files: &[],
         native_rust: true,
     },
@@ -181,8 +191,13 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 fn check_tinyasr_installed(dir: &Path) -> bool {
-    let has_model = dir.join("en-ru-uk.tzf").is_file() || dir.join("en-ru-uk.tzf.gz").is_file();
-    let has_vad = dir.join("silero_vad.onnx").is_file() || dir.join("silero_vad.onnx.gz").is_file();
+    let has_model = dir.join("en-ru-uk.tzf").is_file()
+        || dir.join("en-ru-uk.tzf.gz").is_file()
+        || dir.join("spark-en.tzf").is_file()
+        || dir.join("spark-en.tzf.bin").is_file();
+    let has_vad = dir.join("silero_vad.onnx").is_file()
+        || dir.join("silero_vad.onnx.gz").is_file()
+        || default_bin_dir().join("stt-models/tinyasr-en/silero_vad.onnx").is_file();
     has_model && has_vad
 }
 
@@ -223,7 +238,7 @@ pub fn scan_models(active_model: &str) -> Vec<ModelInfo> {
         .iter()
         .map(|spec| {
             let p = bin.join(spec.rel_dir);
-            let installed = if spec.id == "tinyasr-en" {
+            let installed = if spec.id == "tinyasr-en" || spec.id == "tinyasr-spark-en" {
                 check_tinyasr_installed(&p)
             } else if spec.id == "sherpa-parakeet-v2-en" {
                 check_parakeet_installed(&p)

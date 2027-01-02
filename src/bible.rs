@@ -399,6 +399,7 @@ impl BibleIndex {
             ("Habakkuk", 2, 20),
             ("Deuteronomy", 28, 68),
             ("Proverbs", 4, 27),
+            ("Isaiah", 29, 24),
         ];
         for &(book, ch, vc) in entries {
             let low = book.to_lowercase();
@@ -688,6 +689,19 @@ pub fn normalize_for_scripture(raw: &str) -> String {
         })
         .into_owned();
 
+    // 9. Heal ASR slip "1 and 12" -> "11-12" in scripture positions ("Isaiah 29:1 and 12" -> "Isaiah 29:11-12", "verse 1 and 12" -> "verse 11-12")
+    static RE_ONE_AND_TWELVE_REF: OnceLock<Regex> = OnceLock::new();
+    let re_1_12_ref = RE_ONE_AND_TWELVE_REF.get_or_init(|| {
+        Regex::new(r"(?i)\b((?:[1-3]\s+)?[A-Za-z]+(?:\s+chapter)?\s+\d{1,3}(?:\s*[:.,]\s*|\s+(?:verse\s+)?))1\s+and\s+12\b").unwrap()
+    });
+    s = re_1_12_ref.replace_all(&s, "${1}11-12").into_owned();
+
+    static RE_ONE_AND_TWELVE_VERSE: OnceLock<Regex> = OnceLock::new();
+    let re_1_12_v = RE_ONE_AND_TWELVE_VERSE.get_or_init(|| {
+        Regex::new(r"(?i)\b(verse)\s+1\s+and\s+12\b").unwrap()
+    });
+    s = re_1_12_v.replace_all(&s, "$1 11-12").into_owned();
+
     s
 }
 
@@ -793,10 +807,16 @@ impl ScriptureEngine {
         let re_cue = RE_CUE.get_or_init(|| {
             Regex::new(r"(?i)\b(?:turn|open|read|reading|look|scripture|bible|chapter|verse|psalm|give\s+me|show\s+me|go\s+to)\b").unwrap()
         });
+        static RE_RESET_V1_CUE: OnceLock<Regex> = OnceLock::new();
+        let has_reset_to_v1_cue = RE_RESET_V1_CUE
+            .get_or_init(|| {
+                Regex::new(r"(?i)\b(?:back\s+to|go\s+back|from\s+(?:the\s+)?(?:beginning|top|start|verse\s+1)|start(?:ing)?\s+(?:at|from)\s+(?:verse\s+1|the\s+beginning)|first\s+verse|top\s+of\s+(?:the\s+)?chapter|beginning\s+of\s+(?:the\s+)?chapter|read\s+from\s+(?:verse\s+)?1)\b").unwrap()
+            })
+            .is_match(&norm);
 
-        // 1. Explicit <Book> [chapter] <Ch> ( : | , | verse | space ) <V> [ - <EndV> ]
+        // 1. Explicit <Book> [chapter] <Ch> ( : | , | verse | space ) <V> [ - | to | through | and <EndV> ]
         let re_exp = RE_EXPLICIT.get_or_init(|| {
-            Regex::new(r"(?i)\b((?:[1-3]\s+)?[A-Za-z]+)(?:\s+(chapter))?\s+(\d{1,3})(?:\s*[:.]\s*|\s*[,;\s]\s*(?:verse\s+)?|\s+verse\s+)(\d{1,3})(?:\s*(?:[-–—]|to|through)\s*(\d{1,3}))?\b").unwrap()
+            Regex::new(r"(?i)\b((?:[1-3]\s+)?[A-Za-z]+)(?:\s+(chapter))?\s+(\d{1,3})(?:\s*[:.]\s*|\s*[,;\s]\s*(?:verse\s+)?|\s+verse\s+)(\d{1,3})(?:\s*([-–—]|to|through|and)\s*(\d{1,3}))?\b").unwrap()
         });
 
         let mut best_match: Option<DetectedScripture> = None;
@@ -806,7 +826,8 @@ impl ScriptureEngine {
             let has_chap_word = caps.get(2).is_some();
             let ch: u32 = caps[3].parse().unwrap_or(0);
             let v: u32 = caps[4].parse().unwrap_or(0);
-            let end_v: Option<u32> = caps.get(5).and_then(|m| m.as_str().parse().ok());
+            let range_sep = caps.get(5).map(|m| m.as_str().to_lowercase());
+            let end_v: Option<u32> = caps.get(6).and_then(|m| m.as_str().parse().ok());
             if ch == 0 || v == 0 {
                 continue;
             }
@@ -828,7 +849,9 @@ impl ScriptureEngine {
             if v > vc {
                 continue;
             }
-            let valid_end = end_v.filter(|&e| e > v && e <= vc && e <= v + 15);
+            // "and" conjunction only spans nearby verses (<=3); "to"/"through"/"-" spans up to +15
+            let max_span = if range_sep.as_deref() == Some("and") { 3 } else { 15 };
+            let valid_end = end_v.filter(|&e| e > v && e <= vc && e <= v + max_span);
             let ref_str = if let Some(ev) = valid_end {
                 format!("{book_disp} {ch}:{v}-{ev}")
             } else {
@@ -848,6 +871,21 @@ impl ScriptureEngine {
 
         if let Some(m) = best_match {
             let book_low = m.book.to_lowercase();
+            // Same-chapter backward-to-:1 anti-regression guard:
+            // When already on Book C:10..19 (e.g. Isaiah 29:11), never regress to Book C:1 on a truncated/misheard ":1"
+            // unless the speaker explicitly cues a reset ("go back to", "from verse 1", "beginning of chapter").
+            let same_chapter_teen_to_one = self
+                .active_book
+                .as_ref()
+                .map(|(ab, _)| ab == &book_low)
+                .unwrap_or(false)
+                && self.active_chapter == Some(m.chapter)
+                && matches!(self.active_verse, Some(av) if (10..=19).contains(&av))
+                && m.verse == 1
+                && !has_reset_to_v1_cue;
+            if same_chapter_teen_to_one {
+                return None;
+            }
             self.active_book = Some((book_low, m.book.clone()));
             self.active_chapter = Some(m.chapter);
             self.active_verse = Some(m.verse);
@@ -956,7 +994,8 @@ impl ScriptureEngine {
                 let re_rv = RE_REL_VERSE.get_or_init(|| Regex::new(r"(?i)\bverse\s+(\d{1,3})\b").unwrap());
                 if let Some(caps) = re_rv.captures_iter(&norm).last() {
                     let tv: u32 = caps[1].parse().unwrap_or(0);
-                    if tv >= 1 && tv <= vc && tv != cur_v {
+                    let blocked_teen_to_one = (10..=19).contains(&cur_v) && tv == 1 && !has_reset_to_v1_cue;
+                    if !blocked_teen_to_one && tv >= 1 && tv <= vc && tv != cur_v {
                         let ref_str = format!("{book_disp} {ch}:{tv}");
                         self.active_verse = Some(tv);
                         if !self.is_cooling_down(&ref_str) {
@@ -985,6 +1024,17 @@ impl ScriptureEngine {
             if let Some(caps) = re_co.captures_iter(&norm).last() {
                 if let Some((book_low, book_disp)) = bible.resolve_book(&caps[1]) {
                     let ch: u32 = caps[2].parse().unwrap_or(0);
+                    // Never regress same-chapter active verse >= 2 back to :1 on a chapter-only mention ("Isaiah chapter 29")
+                    let already_in_same_chapter = self
+                        .active_book
+                        .as_ref()
+                        .map(|(ab, _)| ab == &book_low)
+                        .unwrap_or(false)
+                        && self.active_chapter == Some(ch)
+                        && self.active_verse.unwrap_or(0) >= 2;
+                    if already_in_same_chapter && !has_reset_to_v1_cue {
+                        return None;
+                    }
                     if bible.get_verse_count(&book_low, ch).is_some() {
                         let ref_str = format!("{book_disp} {ch}:1");
                         self.active_book = Some((book_low.clone(), book_disp.clone()));
@@ -1150,5 +1200,32 @@ mod tests {
         assert!(should_auto_present(85, "high"));
         assert!(!should_auto_present(85, "ask"));
         assert!(should_auto_present(65, "medium"));
+    }
+
+    #[test]
+    fn heals_isaiah_29_1_and_12_and_blocks_uncued_regression_to_v1() {
+        let bible = BibleIndex::fallback_basic();
+
+        // 1. Direct ASR slip "Isaiah 29:1 and 12" -> heals to Isaiah 29:11-12 (never 29:1!)
+        let mut e1 = ScriptureEngine::new(1);
+        match e1.process_text("In Isaiah 29:1 and 12 the vision of all is become unto you as the words of a book that is sealed", true, &bible) {
+            Some(ScriptureAction::Present(d)) => {
+                assert_eq!(d.reference, "Isaiah 29:11-12");
+                assert_eq!(d.verse, 11);
+                assert_eq!(d.end_verse, Some(12));
+            }
+            _ => panic!("expected Isaiah 29:11-12 for 'Isaiah 29:1 and 12'"),
+        }
+
+        // 2. While on Isaiah 29:11, uncued "Isaiah 29:1" or "Isaiah chapter 29" must NOT regress to 29:1
+        assert!(e1.process_text("Isaiah 29:1", true, &bible).is_none());
+        assert!(e1.process_text("as we read in Isaiah chapter 29 about the sealed book", true, &bible).is_none());
+        assert_eq!(e1.active_verse, Some(11));
+
+        // 3. Explicit backward/reset cue ("go back to Isaiah 29:1") MUST still work
+        match e1.process_text("Now let's go back to Isaiah 29:1", true, &bible) {
+            Some(ScriptureAction::Present(d)) => assert_eq!(d.reference, "Isaiah 29:1"),
+            _ => panic!("expected explicit 'go back to Isaiah 29:1' to succeed"),
+        }
     }
 }

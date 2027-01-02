@@ -1,6 +1,7 @@
 //! Native Rust Local Brain runtime manager (`llama-server.exe` / `llama-server`).
 //! Automatically selects Vulkan/CUDA/Metal GPU offload when available, falling back cleanly
-//! to bounded CPU threads (`-t 2 -c 3072`) so live STT and FreeShow UI stay smooth.
+//! to low-RAM bounded CPU settings (`-c 2048 -np 1 -b 256 -ub 128 -ctk q8_0 -ctv q8_0 -fa on --no-warmup`)
+//! plus an automatic background idle reaper that frees 100% of Brain RAM after 2 minutes idle.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::config::default_bin_dir;
 
-const IDLE_SHUTDOWN: Duration = Duration::from_secs(3 * 60);
+const IDLE_SHUTDOWN: Duration = Duration::from_secs(2 * 60);
+const IDLE_REAPER_POLL: Duration = Duration::from_secs(20);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
 const DEFAULT_BRAIN_ORDER: &[&str] = &["brain-lfm25-350m", "brain-qwen3-06b", "brain-qwen25-05b"];
 
@@ -134,8 +136,29 @@ pub struct BrainManager {
 
 impl BrainManager {
     pub fn new() -> Self {
+        let inner: Arc<Mutex<Option<RunningBrain>>> = Arc::new(Mutex::new(None));
+        let reaper_inner = Arc::clone(&inner);
+        std::thread::Builder::new()
+            .name("brain-idle-reaper".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(IDLE_REAPER_POLL);
+                if let Ok(mut guard) = reaper_inner.lock() {
+                    if let Some(rb) = guard.as_mut() {
+                        if matches!(rb.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                            *guard = None;
+                        } else if rb.last_used.elapsed() > IDLE_SHUTDOWN {
+                            let _ = rb.child.kill();
+                            let _ = rb.child.wait();
+                            eprintln!("[Brain] Auto-stopped idle llama-server ({}) to free RAM", rb.model_id);
+                            *guard = None;
+                        }
+                    }
+                }
+            })
+            .ok();
+
         Self {
-            inner: Arc::new(Mutex::new(None)),
+            inner,
             switch_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -184,6 +207,22 @@ impl BrainManager {
     }
 
     fn spawn_and_wait(exe: &Path, model_id: &str, model_path: &Path, gpu_layers: u32) -> Result<RunningBrain, String> {
+        match Self::spawn_and_wait_with_kv(exe, model_id, model_path, gpu_layers, true) {
+            Ok(rb) => Ok(rb),
+            Err(first_err) => {
+                eprintln!("[Brain] Quantized KV startup failed ({first_err}), retrying with default KV cache");
+                Self::spawn_and_wait_with_kv(exe, model_id, model_path, gpu_layers, false)
+            }
+        }
+    }
+
+    fn spawn_and_wait_with_kv(
+        exe: &Path,
+        model_id: &str,
+        model_path: &Path,
+        gpu_layers: u32,
+        quantized_kv: bool,
+    ) -> Result<RunningBrain, String> {
         let port = find_free_port();
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let threads = if gpu_layers > 0 {
@@ -191,24 +230,44 @@ impl BrainManager {
         } else {
             (cores / 4).clamp(1, 2)
         };
-        let ctx_size = if gpu_layers > 0 { "4096" } else { "3072" };
+        let ctx_size = if gpu_layers > 0 { "4096" } else { "2048" };
+
+        let mut args: Vec<String> = vec![
+            "-m".into(),
+            model_path.to_string_lossy().into_owned(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "-c".into(),
+            ctx_size.into(),
+            "-np".into(),
+            "1".into(),
+            "-b".into(),
+            "256".into(),
+            "-ub".into(),
+            "128".into(),
+            "-t".into(),
+            threads.to_string(),
+            "-ngl".into(),
+            gpu_layers.to_string(),
+            "--no-warmup".into(),
+            "--no-webui".into(),
+        ];
+        if quantized_kv {
+            args.extend([
+                "-ctk".into(),
+                "q8_0".into(),
+                "-ctv".into(),
+                "q8_0".into(),
+                "-fa".into(),
+                "on".into(),
+            ]);
+        }
 
         let mut cmd = Command::new(exe);
         cmd.current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
-            .args([
-                "-m",
-                &model_path.to_string_lossy(),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "-c",
-                ctx_size,
-                "-t",
-                &threads.to_string(),
-                "-ngl",
-                &gpu_layers.to_string(),
-            ])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

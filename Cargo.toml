@@ -1,12 +1,11 @@
 [package]
 name = "freeshow-smart"
-version = "1.4.1"
+version = "1.5.0"
 edition = "2021"
-description = "Headless native Rust FreeShow Smart backend (Peel Listen 1, TinyASR, Freya Miskal, Kirinki-110M, Parakeet v2, Local Brain, Scripture Engine, WebSocket Hub) + packaged Svelte Smart components"
+description = "Headless native Rust FreeShow Smart backend (Peel Listen 1, TinyASR, Parakeet v2, Local Brain, Scripture Engine, WebSocket Hub) + packaged Svelte Smart components"
 
 [dependencies]
 tinyasr = { path = "crates/tinyasr" }
-lct-engine = { path = "crates/lct-engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cpal = "0.15"

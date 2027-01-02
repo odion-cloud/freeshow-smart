@@ -49,7 +49,6 @@ pub struct SharedState {
     pub scripture_engine: ScriptureEngine,
     pub detections: VecDeque<DetectedScripture>,
     pub freeshow_connected: bool,
-    pub stt: SttManager,
     pub ws: Option<WsHub>,
 }
 
@@ -116,6 +115,8 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
     let stt = SttManager::new(&cfg.active_model);
     let audio_sink = stt.audio_sink();
     let event_bus = stt.bus.clone();
+    let stt_status = stt.status.clone();
+    let stt_mgr = Arc::new(Mutex::new(stt));
     let brain = BrainManager::new();
     let brain_handle = brain.clone();
     let ws = WsHub::start(cfg.ws_port).ok();
@@ -128,7 +129,6 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
         scripture_engine,
         detections: VecDeque::new(),
         freeshow_connected: init_connected,
-        stt,
         ws,
     }));
 
@@ -230,6 +230,9 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                 | (Method::Get, "/devices")
         ) {
             let shared_t = shared.clone();
+            let stt_t = stt_mgr.clone();
+            let stt_status_t = stt_status.clone();
+            let bus_t = event_bus.clone();
             let brain_t = brain_handle.clone();
             thread::spawn(move || {
                 let resp = match (method, url_path.as_str()) {
@@ -284,8 +287,8 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                         let args = parsed.get("arguments").cloned().unwrap_or_else(|| json!({}));
                         match name {
                             "status" => {
+                                let ss = stt_status_t.lock().unwrap().clone();
                                 let st = shared_t.lock().unwrap();
-                                let ss = st.stt.snapshot();
                                 json_resp(200, json!({ "ok": true, "result": { "state": ss.state, "model": ss.model, "bible": st.bible.name, "rss_mb": current_rss_mb(), "freeshow_connected": st.freeshow_connected } }).to_string())
                             }
                             "detect_scripture" => {
@@ -364,6 +367,7 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                             st.config.clone()
                         };
                         let cb_shared = shared_t.clone();
+                        let cb_bus = bus_t.clone();
                         let on_seg = Arc::new(move |text: String, is_final: bool| {
                             let mut st = cb_shared.lock().unwrap();
                             if is_final {
@@ -389,7 +393,7 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                                     "autoPresent": auto_present,
                                     "verseText": d.verse_text,
                                 });
-                                st.stt.bus.emit(ev.clone());
+                                cb_bus.emit(ev.clone());
                                 if let Some(ref ws) = st.ws {
                                     ws.broadcast("ai_scripture", ev);
                                 }
@@ -399,8 +403,9 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                                 }
                             }
                         });
-                        let mut st = shared_t.lock().unwrap();
-                        match st.stt.start(start_req, &cfg_snap, on_seg) {
+                        // Lock ONLY stt_mgr during model load — SharedState remains 100% unlocked for /health and /status!
+                        let mut mgr = stt_t.lock().unwrap();
+                        match mgr.start(start_req, &cfg_snap, on_seg) {
                             Ok(()) => json_resp(200, r#"{"ok":true}"#.to_string()),
                             Err(e) => json_resp(500, json!({ "ok": false, "error": e }).to_string()),
                         }
@@ -414,8 +419,8 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
 
         let resp = match (method, url_path.as_str()) {
             (Method::Get, "/health") => {
+                let ss = stt_status.lock().unwrap().clone();
                 let st = shared.lock().unwrap();
-                let ss = st.stt.snapshot();
                 json_resp(
                     200,
                     json!({
@@ -432,8 +437,8 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                 )
             }
             (Method::Get, "/status") => {
+                let ss = stt_status.lock().unwrap().clone();
                 let st = shared.lock().unwrap();
-                let ss = st.stt.snapshot();
                 let snap = StatusSnapshot {
                     state: ss.state,
                     model: ss.model,
@@ -460,25 +465,25 @@ pub fn run_server(cfg: DaemonConfig) -> Result<(), String> {
                 json_resp(200, json!({ "models": list, "installed_count": installed_count }).to_string())
             }
             (Method::Post, "/stt/pause") | (Method::Post, "/pause") => {
-                shared.lock().unwrap().stt.pause();
+                stt_mgr.lock().unwrap().pause();
                 json_resp(200, r#"{"ok":true}"#.to_string())
             }
             (Method::Post, "/stt/resume") | (Method::Post, "/resume") => {
-                shared.lock().unwrap().stt.resume();
+                stt_mgr.lock().unwrap().resume();
                 json_resp(200, r#"{"ok":true}"#.to_string())
             }
             (Method::Post, "/stt/flush") => {
-                shared.lock().unwrap().stt.flush();
+                stt_mgr.lock().unwrap().flush();
                 json_resp(200, r#"{"ok":true}"#.to_string())
             }
             (Method::Post, "/stt/stop") | (Method::Post, "/stop") => {
-                shared.lock().unwrap().stt.stop();
+                stt_mgr.lock().unwrap().stop();
                 json_resp(200, r#"{"ok":true}"#.to_string())
             }
             (Method::Post, "/stt/scene") => {
                 let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap_or_default();
                 let scene = parsed.get("scene").and_then(|x| x.as_str()).unwrap_or("speech");
-                shared.lock().unwrap().stt.set_scene(scene);
+                stt_mgr.lock().unwrap().set_scene(scene);
                 json_resp(200, r#"{"ok":true}"#.to_string())
             }
             (Method::Post, "/clear") => {

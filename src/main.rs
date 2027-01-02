@@ -4,7 +4,6 @@ mod bible;
 mod brain;
 mod config;
 mod freeshow_api;
-mod miskal_engine;
 mod models;
 mod ort_models;
 mod server;
@@ -20,21 +19,6 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 use stt::{extract_text_events, load_tinyasr_models, open_tinyasr_session};
-
-#[cfg(windows)]
-fn lower_process_priority() {
-    extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn SetPriorityClass(process: isize, priority_class: u32) -> i32;
-    }
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    unsafe {
-        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-    }
-}
-
-#[cfg(not(windows))]
-fn lower_process_priority() {}
 
 fn read_wav_pcm16_mono(path: &str) -> Result<Vec<f32>, String> {
     let bytes = fs::read(path).map_err(|e| format!("read wav failed: {e}"))?;
@@ -116,25 +100,6 @@ fn run_bench_sherpa(wav_path: &str, model_id: &str, model_type: &str, is_peel: b
     Ok(())
 }
 
-fn run_bench_kirinki(wav_path: &str, cfg: &DaemonConfig) -> Result<(), String> {
-    let dir = models::model_dir_for("kirinki-110m")
-        .ok_or_else(|| "kirinki-110m model path unknown".to_string())?;
-    let t_boot = Instant::now();
-    let mut engine = ort_models::KirinkiEngine::load(&dir, cfg.threads)?;
-    let boot_ms = t_boot.elapsed().as_millis();
-    let audio = read_wav_pcm16_mono(wav_path)?;
-    let dur_s = audio.len() as f32 / 16_000.0;
-    let t0 = Instant::now();
-    let text = engine.transcribe(&audio)?;
-    let elapsed_s = t0.elapsed().as_secs_f32();
-    println!(
-        "KIRINKI-110M | threads={} | boot={}ms | audio={:.1}s | elapsed={:.2}s | RTF={:.4} | speed={:.1}x RT | RSS={:.1} MB",
-        cfg.threads, boot_ms, dur_s, elapsed_s, elapsed_s / dur_s, dur_s / elapsed_s, server::current_rss_mb()
-    );
-    println!("TRANSCRIPT: {text}");
-    Ok(())
-}
-
 fn run_bench_minko(wav_path: &str, cfg: &DaemonConfig) -> Result<(), String> {
     let dir = models::model_dir_for("minko-voice-isolation")
         .ok_or_else(|| "minko-voice-isolation path unknown".to_string())?;
@@ -149,7 +114,6 @@ fn run_bench_minko(wav_path: &str, cfg: &DaemonConfig) -> Result<(), String> {
 }
 
 fn main() {
-    lower_process_priority();
     let args: Vec<String> = env::args().collect();
     let cfg = DaemonConfig::load_or_create();
 
@@ -167,7 +131,7 @@ fn main() {
 
     if let Some(idx) = args.iter().position(|a| a == "--bench") {
         let Some(wav_path) = args.get(idx + 1) else {
-            eprintln!("Usage: freeshow-smart --bench <path.wav> [--engine peel|parakeet|tinyasr|kirinki]");
+            eprintln!("Usage: freeshow-smart --bench <path.wav> [--engine peel|parakeet|tinyasr]");
             std::process::exit(2);
         };
         let eng = args
@@ -176,10 +140,13 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .map(|s| s.as_str())
             .unwrap_or("peel");
+        let parakeet_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 4);
         let res = match eng {
-            "peel" | "peel-listen-1" => run_bench_sherpa(wav_path, "peel-listen-1", "transducer", true, 2),
-            "parakeet" | "sherpa-parakeet-v2-en" => run_bench_sherpa(wav_path, "sherpa-parakeet-v2-en", "nemo_transducer", false, cfg.threads),
-            "kirinki" | "kirinki-110m" => run_bench_kirinki(wav_path, &cfg),
+            "peel" | "peel-listen-1" => run_bench_sherpa(wav_path, "peel-listen-1", "transducer", true, 3),
+            "parakeet" | "sherpa-parakeet-v2-en" => run_bench_sherpa(wav_path, "sherpa-parakeet-v2-en", "nemo_transducer", false, parakeet_threads),
             _ => run_bench_tinyasr(wav_path, &cfg),
         };
         if let Err(e) = res {

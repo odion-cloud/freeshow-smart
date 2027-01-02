@@ -365,7 +365,9 @@ impl SherpaOfflineEngine {
         let c_tok = CString::new(tokens.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let c_prov = CString::new("cpu").unwrap();
         let c_type = CString::new(model_type).map_err(|e| e.to_string())?;
-        let c_method = CString::new("greedy_search").unwrap();
+        // Upstream BananaPeelLabs/peel-listen-1 uses modified_beam_search (max_active_paths=4) for best accuracy;
+        // Parakeet TDT uses greedy_search for maximum CPU throughput.
+        let c_method = CString::new(if is_peel { "modified_beam_search" } else { "greedy_search" }).unwrap();
 
         unsafe {
             // Preload sibling onnxruntime.dll (v1.28.2) so Windows does NOT bind System32's older v1.17.1

@@ -29,8 +29,6 @@
     function engineForVariant(variant: string): string {
         if (variant === "peel-listen-1" || variant.startsWith("sherpa-")) return "sherpa"
         if (variant === "tinyasr-en") return "tinyasr"
-        if (variant === "miskal-en") return "miskal"
-        if (variant === "kirinki-110m") return "kirinki"
         if (variant === "speechmatics-realtime") return "speechmatics"
         if (variant === "assemblyai-v3") return "assemblyai"
         if (variant === "elevenlabs-scribe-live") return "elevenlabs"
@@ -108,12 +106,10 @@
     ]
 
     const modelOptions: { value: SttModelVariant; label: string }[] = [
-        { value: "peel-listen-1", label: "Peel Listen 1 (71 MB INT8 — Recommended Fastest 31.1× RT CPU)" },
+        { value: "peel-listen-1", label: "Peel Listen 1 (71 MB INT8 — Fast CPU + Beam Search)" },
         { value: "tinyasr-en", label: "Telegram TinyASR INT4 (38 MB — Ultra-Light ~80 MB RAM, Native Rust)" },
-        { value: "miskal-en", label: "Freya Miskal Nano EN (7.7 MB — Ultra-Light <40 MB RAM, Native Rust)" },
-        { value: "kirinki-110m", label: "Kirinki-110M (193 MB INT8 — 19.1× RT Native Rust ORT)" },
-        { value: "sherpa-parakeet-v2-en", label: "Sherpa Parakeet TDT 0.6B v2 EN (460 MB — 3.7× RT High Accuracy)" },
-        { value: "cohere-nano-q4", label: "Cohere Transcribe 2 Nano CPU Q4 (257 MB — 2.4× RT Accents)" },
+        { value: "sherpa-parakeet-v2-en", label: "Sherpa Parakeet TDT 0.6B v2 EN (460 MB — High Accuracy CPU)" },
+        { value: "cohere-nano-q4", label: "Cohere Transcribe 2 Nano CPU Q4 (257 MB — Accents + Language Lock)" },
         { value: "earshot-nano-q4", label: "Cohere Transcribe 2 Nano WebGPU (272 MB — GPU Accelerated)" },
         { value: "speechmatics-realtime", label: "Speechmatics Real-Time (Cloud WebSocket — Accents + Vocabulary)" },
         { value: "assemblyai-v3", label: "AssemblyAI Streaming v3 (Cloud WebSocket Live)" },

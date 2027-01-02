@@ -95,15 +95,25 @@ pub fn open_tinyasr_session<'m>(
     models: &'m Models,
     cfg: &DaemonConfig,
 ) -> Result<Session<'m>, String> {
+    // low_cpu=true uses fast greedy (beam=1) for mid-sentence refreshes while keeping full beam on sentence-end finals (~6.7x RT)
+    open_tinyasr_session_with_mode(models, cfg, true, cfg.beam.clamp(1, 2))
+}
+
+pub fn open_tinyasr_session_with_mode<'m>(
+    models: &'m Models,
+    cfg: &DaemonConfig,
+    low_cpu: bool,
+    beam: usize,
+) -> Result<Session<'m>, String> {
     let t_start = Instant::now();
     let mut s = Session::new(
         models,
         &cfg.language,
         Options {
             clock: Some(Box::new(move || t_start.elapsed().as_secs_f64())),
-            decode_rtf: 0.05,
-            beam: cfg.beam.clamp(1, 2),
-            low_cpu: true,
+            decode_rtf: 0.08,
+            beam: beam.clamp(1, 2),
+            low_cpu,
         },
     )?;
     let phrases = build_context_phrases(&cfg.custom_keyterms);
@@ -188,6 +198,7 @@ impl TranscriptLog {
 pub struct SessionHygiene {
     created_at: Instant,
     last_speech_at: Instant,
+    utterance_started_at: Option<Instant>,
 }
 
 impl SessionHygiene {
@@ -196,27 +207,47 @@ impl SessionHygiene {
         Self {
             created_at: now,
             last_speech_at: now,
+            utterance_started_at: None,
         }
     }
 
     pub fn mark_speech(&mut self) {
+        let now = Instant::now();
+        self.last_speech_at = now;
+        if self.utterance_started_at.is_none() {
+            self.utterance_started_at = Some(now);
+        }
+    }
+
+    pub fn mark_commit(&mut self) {
         self.last_speech_at = Instant::now();
+        self.utterance_started_at = None;
+    }
+
+    /// Force a clean session.finish() + recycle after 45s of uninterrupted open speech (ported from tinyasr-web live.ts)
+    pub fn should_max_utterance_cut(&self, has_open_partial: bool) -> bool {
+        has_open_partial
+            && self
+                .utterance_started_at
+                .map(|t| t.elapsed() > Duration::from_secs(45))
+                .unwrap_or(false)
     }
 
     pub fn should_commit_recycle(&self) -> bool {
-        self.created_at.elapsed() > Duration::from_secs(75)
+        self.created_at.elapsed() > Duration::from_secs(90)
     }
 
     pub fn should_quiet_recycle(&self, has_open_partial: bool) -> bool {
         !has_open_partial
-            && self.created_at.elapsed() > Duration::from_secs(60)
-            && self.last_speech_at.elapsed() > Duration::from_millis(1500)
+            && self.created_at.elapsed() > Duration::from_secs(75)
+            && self.last_speech_at.elapsed() > Duration::from_millis(1800)
     }
 
     pub fn reset(&mut self) {
         let now = Instant::now();
         self.created_at = now;
         self.last_speech_at = now;
+        self.utterance_started_at = None;
     }
 }
 

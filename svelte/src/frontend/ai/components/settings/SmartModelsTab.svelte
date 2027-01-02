@@ -40,7 +40,7 @@
         {
             id: "tinyasr-en",
             title: "Telegram TinyASR INT4 (Ultra-Light ~80 MB RAM)",
-            subtitle: "35 MB Rust SIMD streaming engine (6.7× RT idle, ~80 MB RAM) with built-in Silero VAD.",
+            subtitle: "35 MB Rust SIMD streaming engine (~80 MB RAM) with built-in Silero VAD & adaptive low-CPU mode.",
             sizeLabel: "38 MB",
             group: "stt",
             variant: "tinyasr-en",
@@ -48,54 +48,34 @@
             tierRank: 2
         },
         {
-            id: "miskal-en",
-            title: "Freya Miskal Nano EN (7.7 MB Pure Rust — Ultra-Light)",
-            subtitle: "Apache-2.0 looped Conformer + ternary LM (<40 MB RAM, ultra-fast dual-pass CPU engine, requires FreeShow Smart).",
-            sizeLabel: "7.7 MB",
-            group: "stt",
-            variant: "miskal-en",
-            engineName: "miskal",
-            tierRank: 3
-        },
-        {
-            id: "kirinki-110m",
-            title: "Kirinki-110M (Parakeet TDT INT8 — Native Rust ORT)",
-            subtitle: "19.1× RT English dictation ONNX model (~328 MB RAM, requires FreeShow Smart module).",
-            sizeLabel: "193 MB",
-            group: "stt",
-            variant: "kirinki-110m",
-            engineName: "kirinki",
-            tierRank: 4
-        },
-        {
             id: "sherpa-parakeet-v2-en",
             title: "Sherpa Parakeet TDT 0.6B v2 EN (INT8)",
-            subtitle: "NVIDIA English-only FastConformer TDT (3.7× RT CPU, ~5.9% WER highest local accuracy).",
+            subtitle: "NVIDIA English-only FastConformer TDT (~5.9% WER highest local accuracy, multi-threaded Rust CPU).",
             sizeLabel: "460 MB",
             group: "stt",
             variant: "sherpa-parakeet-v2-en",
             engineName: "sherpa",
-            tierRank: 5
+            tierRank: 3
         },
         {
             id: "cohere-nano-q4",
             title: "Cohere Transcribe 2 Nano (CPU 4-bit)",
-            subtitle: "2.4× RT CPU with strong accent recovery, clean punctuation, and noisy-room accuracy.",
+            subtitle: "Strong accent recovery, clean punctuation, and strict language lock.",
             sizeLabel: "257 MB",
             group: "stt",
             variant: "cohere-nano-q4",
             engineName: "tstt",
-            tierRank: 6
+            tierRank: 4
         },
         {
             id: "earshot-nano-q4",
             title: "Cohere Transcribe 2 Nano (WebGPU)",
-            subtitle: "GPU-accelerated inference when Hardware Acceleration is active.",
+            subtitle: "GPU-accelerated full-sentence inference when Hardware Acceleration is active.",
             sizeLabel: "272 MB",
             group: "stt",
             variant: "earshot-nano-q4",
             engineName: "earshot",
-            tierRank: 7
+            tierRank: 5
         },
         {
             id: "minko-voice-isolation",

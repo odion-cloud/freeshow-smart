@@ -2428,17 +2428,21 @@ impl Model {
     pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
         let search = || {
             if beam > 1 {
-                if let Some(dur) = &self.dur {
-                    return self.beam_tdt(dur, enc, te, lang, beam, ctx);
-                }
-                let mut hyps = self.start_beam(lang);
-                self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
-                if let Some(cg) = ctx {
-                    for h in &mut hyps {
-                        h.logp += cg.finalize(h.ctx);
+                let beam_toks = if let Some(dur) = &self.dur {
+                    self.beam_tdt(dur, enc, te, lang, beam, ctx)
+                } else {
+                    let mut hyps = self.start_beam(lang);
+                    self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
+                    if let Some(cg) = ctx {
+                        for h in &mut hyps {
+                            h.logp += cg.finalize(h.ctx);
+                        }
                     }
+                    Model::best(&hyps)
+                };
+                if !beam_toks.is_empty() {
+                    return beam_toks;
                 }
-                return Model::best(&hyps);
             }
             let mut dec = Decoding::new(self, lang);
             self.greedy(enc, te, lang, &mut dec, 0)

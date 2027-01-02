@@ -17,7 +17,7 @@ pub struct DaemonConfig {
     pub freeshow_bible_id: String,
     /// Folder containing TinyASR model files (en-ru-uk.tzf + silero_vad.onnx)
     pub model_dir: String,
-    /// Currently selected curated model ID (e.g. "tinyasr-en", "peel-listen-1", "kirinki-110m")
+    /// Currently selected curated model ID (e.g. "tinyasr-en", "peel-listen-1", "sherpa-parakeet-v2-en")
     pub active_model: String,
     /// Optional Minko voice isolation toggle (default OFF to conserve CPU)
     pub voice_isolation: bool,
@@ -149,7 +149,9 @@ impl DaemonConfig {
         if self.language.trim().is_empty() {
             self.language = "en".to_string();
         }
-        if self.active_model.trim().is_empty() {
+        if self.active_model.trim().is_empty()
+            || matches!(self.active_model.as_str(), "miskal-en" | "kirinki-110m")
+        {
             self.active_model = "tinyasr-en".to_string();
         }
     }

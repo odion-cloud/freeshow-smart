@@ -51,26 +51,6 @@ const CURATED_MODELS: &[ModelSpec] = &[
         native_rust: true,
     },
     ModelSpec {
-        id: "miskal-en",
-        name: "Freya Miskal Nano EN (7.7 MB Pure Rust)",
-        group: "stt",
-        runtime: "miskal",
-        note: "7.7 MB · <40 MB RAM · 40–130× RT pure-Rust CPU (ultra-light English)",
-        rel_dir: "stt-models/miskal-en",
-        required_files: &["miskal-en.fry", "spm-en-1024-v1.model"],
-        native_rust: true,
-    },
-    ModelSpec {
-        id: "kirinki-110m",
-        name: "Kirinki-110M (Parakeet TDT INT8)",
-        group: "stt",
-        runtime: "kirinki",
-        note: "English dictation model · native Rust ONNX Runtime",
-        rel_dir: "stt-models/kirinki-110m",
-        required_files: &["encoder.int8.onnx", "decoder.onnx", "joint_decision.onnx", "parakeet_vocab.json", "fb.bin", "window.bin"],
-        native_rust: true,
-    },
-    ModelSpec {
         id: "sherpa-parakeet-v2-en",
         name: "Sherpa Parakeet TDT 0.6B v2 EN",
         group: "stt",
@@ -291,8 +271,8 @@ mod tests {
         let ids: Vec<&str> = CURATED_MODELS.iter().map(|m| m.id).collect();
         assert!(ids.contains(&"peel-listen-1"));
         assert!(ids.contains(&"tinyasr-en"));
-        assert!(ids.contains(&"miskal-en"));
-        assert!(ids.contains(&"kirinki-110m"));
+        assert!(!ids.contains(&"miskal-en"));
+        assert!(!ids.contains(&"kirinki-110m"));
         assert!(ids.contains(&"minko-voice-isolation"));
         assert!(!ids.contains(&"earshot-large-q4"));
         assert!(!ids.contains(&"brain-qwen25-15b"));

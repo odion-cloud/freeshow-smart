@@ -160,6 +160,7 @@ pub struct SegmentedUtterance {
     pub end_sample: u64,
     pub forced: bool,
     pub low_rms: bool,
+    pub speech_frames: usize,
 }
 
 /// Native Rust port of EarshotLiveSegmenter (energy/adaptive-floor VAD with pre-roll & max-segment split).
@@ -182,11 +183,19 @@ pub struct LiveSegmenter {
 
 impl LiveSegmenter {
     pub fn new(max_segment_samples: usize) -> Self {
+        Self::with_timings(max_segment_samples, 16, 12)
+    }
+
+    pub fn with_timings(
+        max_segment_samples: usize,
+        pre_roll_frames: usize,
+        trailing_silence_frames: usize,
+    ) -> Self {
         Self {
             max_segment_samples,
-            pre_roll_frames: 16,        // ~480ms pre-roll
-            trailing_silence_frames: 12, // ~360ms pause commits (snappier live end)
-            min_speech_frames: 8,        // ~240ms min speech (rejects clicks)
+            pre_roll_frames,
+            trailing_silence_frames,
+            min_speech_frames: 8, // ~240ms min speech (rejects clicks)
             pending: Vec::new(),
             pre_roll: VecDeque::new(),
             current: Vec::new(),
@@ -202,6 +211,14 @@ impl LiveSegmenter {
 
     pub fn is_speaking(&self) -> bool {
         self.speaking
+    }
+
+    pub fn speech_frames(&self) -> usize {
+        self.speech_frames
+    }
+
+    pub fn current_start_sample(&self) -> u64 {
+        self.current_start_sample
     }
 
     pub fn current_audio(&self) -> &[f32] {
@@ -262,6 +279,7 @@ impl LiveSegmenter {
                         end_sample: self.total_samples,
                         forced: true,
                         low_rms: avg_rms < 0.014,
+                        speech_frames: self.speech_frames,
                     });
                     self.current_start_sample = self.total_samples;
                     self.silence_frames = 0;
@@ -276,6 +294,7 @@ impl LiveSegmenter {
                             end_sample: self.total_samples,
                             forced: false,
                             low_rms: avg_rms < 0.014,
+                            speech_frames: self.speech_frames,
                         });
                     } else {
                         self.current.clear();
@@ -297,6 +316,7 @@ impl LiveSegmenter {
             self.pending.clear();
         }
         let had = self.speaking && self.speech_frames >= 4 && self.current.len() >= SAMPLE_RATE / 4;
+        let sf = self.speech_frames;
         self.speaking = false;
         self.speech_frames = 0;
         self.silence_frames = 0;
@@ -310,6 +330,7 @@ impl LiveSegmenter {
                 end_sample: self.total_samples,
                 forced: false,
                 low_rms: avg_rms < 0.014,
+                speech_frames: sf,
             })
         } else {
             self.current.clear();

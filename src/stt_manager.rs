@@ -1,5 +1,5 @@
 //! Unified native Rust STT Manager replacing Electron's TS SpeechToTextManager,
-//! SherpaTranscriber/sherpaWorker, TinyAsrTranscriber/tinyasrWorker, and KirinkiTranscriber.
+//! SherpaTranscriber/sherpaWorker, and TinyAsrTranscriber/tinyasrWorker.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,11 +15,12 @@ use crate::audio_pipeline::{
     filter_hallucinations, normalize_quiet_audio, LiveSegmenter, SAMPLE_RATE,
 };
 use crate::config::DaemonConfig;
-use crate::miskal_engine::MiskalEngine;
 use crate::models::model_dir_for;
-use crate::ort_models::KirinkiEngine;
 use crate::sherpa_ffi::SherpaOfflineEngine;
-use crate::stt::{extract_text_events, load_tinyasr_models, open_tinyasr_session, SessionHygiene};
+use crate::stt::{
+    extract_text_events, load_tinyasr_models, open_tinyasr_session, open_tinyasr_session_with_mode,
+    SessionHygiene,
+};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -78,8 +79,6 @@ enum WorkerCmd {
 enum ActiveBackend {
     TinyAsr(tinyasr::Session<'static>),
     Sherpa(SherpaOfflineEngine),
-    Kirinki(KirinkiEngine),
-    Miskal(MiskalEngine),
 }
 
 // SAFETY: only accessed from the single STT worker thread.
@@ -95,6 +94,7 @@ pub struct SttManager {
     pcm_sink: Arc<Mutex<Option<SyncSender<Vec<f32>>>>>,
     cmd_tx: Option<mpsc::Sender<WorkerCmd>>,
     stop_flag: Option<Arc<AtomicBool>>,
+    worker_handle: Option<thread::JoinHandle<()>>,
     tinyasr_cache: Arc<Mutex<Option<CachedTinyAsrModels>>>,
 }
 
@@ -113,6 +113,7 @@ impl SttManager {
             pcm_sink: Arc::new(Mutex::new(None)),
             cmd_tx: None,
             stop_flag: None,
+            worker_handle: None,
             tinyasr_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -183,6 +184,10 @@ impl SttManager {
         if let Ok(mut guard) = self.pcm_sink.lock() {
             *guard = None;
         }
+        // Cleanly join old worker so rapid restarts never leave competing TinyASR/Sherpa threads burning CPU
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
         let mut st = self.status.lock().unwrap();
         st.state = "idle".to_string();
         st.vad_state = "listening".to_string();
@@ -209,7 +214,7 @@ impl SttManager {
         let language = req.language.unwrap_or_else(|| cfg.language.clone());
         let use_mic = req.use_mic.unwrap_or(false);
 
-        let (pcm_tx, pcm_rx): (SyncSender<Vec<f32>>, Receiver<Vec<f32>>) = mpsc::sync_channel(48);
+        let (pcm_tx, pcm_rx): (SyncSender<Vec<f32>>, Receiver<Vec<f32>>) = mpsc::sync_channel(96);
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = stop_flag.clone();
@@ -232,8 +237,9 @@ impl SttManager {
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let tinyasr_cache = self.tinyasr_cache.clone();
+        let hw_cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
 
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let model_dir = match model_dir_for(&model_id) {
                 Some(d) => d,
                 None => {
@@ -254,7 +260,7 @@ impl SttManager {
                     };
                     let loaded_res = match cached {
                         Some(m) => Ok(m),
-                        None => load_tinyasr_models(&cfg_clone.model_dir, threads).map(|m| {
+                        None => load_tinyasr_models(&cfg_clone.model_dir, hw_cores.clamp(2, 3)).map(|m| {
                             let leaked: &'static tinyasr::Models = Box::leak(Box::new(m));
                             *tinyasr_cache.lock().unwrap() =
                                 Some(CachedTinyAsrModels(cfg_clone.model_dir.clone(), leaked));
@@ -278,29 +284,15 @@ impl SttManager {
                         }
                     }
                 }
-                "peel-listen-1" => match SherpaOfflineEngine::load(&model_dir, "transducer", 2, true) {
+                "peel-listen-1" => match SherpaOfflineEngine::load(&model_dir, "transducer", hw_cores.clamp(2, 3), true) {
                     Ok(e) => ActiveBackend::Sherpa(e),
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 },
-                "sherpa-parakeet-v2-en" => match SherpaOfflineEngine::load(&model_dir, "nemo_transducer", threads.min(3), false) {
+                "sherpa-parakeet-v2-en" => match SherpaOfflineEngine::load(&model_dir, "nemo_transducer", hw_cores.clamp(2, 4), false) {
                     Ok(e) => ActiveBackend::Sherpa(e),
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                },
-                "kirinki-110m" => match KirinkiEngine::load(&model_dir, threads) {
-                    Ok(e) => ActiveBackend::Kirinki(e),
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                },
-                "miskal-en" => match MiskalEngine::load(&model_dir, threads.min(2)) {
-                    Ok(e) => ActiveBackend::Miskal(e),
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
@@ -317,30 +309,33 @@ impl SttManager {
                 st.state = "listening".to_string();
                 st.model = model_id.clone();
                 st.vad_state = "listening".to_string();
+                st.ewma_rtf = 0.0;
                 st.last_error = None;
             }
             bus.emit(json!({ "type": "status", "state": "listening", "model": model_id, "vadState": "listening" }));
             let _ = ready_tx.send(Ok(()));
 
-            let max_seg = match model_id.as_str() {
-                "peel-listen-1" | "miskal-en" => (5.5 * SAMPLE_RATE as f32) as usize,
-                "kirinki-110m" => (5.0 * SAMPLE_RATE as f32) as usize,
-                _ => (4.5 * SAMPLE_RATE as f32) as usize,
+            let mut segmenter = match model_id.as_str() {
+                // Upstream peel_listen.py: 0.78s pre-roll, 0.60s silence, 8.0s max window for fuller sentence accuracy
+                "peel-listen-1" => LiveSegmenter::with_timings((8.0 * SAMPLE_RATE as f32) as usize, 26, 20),
+                // Parakeet 0.6B: balanced 0.54s pre-roll, 0.48s silence, 7.5s max window (fewer redundant 0.6B encoder passes)
+                _ => LiveSegmenter::with_timings((7.5 * SAMPLE_RATE as f32) as usize, 18, 16),
             };
-            let mut segmenter = LiveSegmenter::new(max_seg);
             let mut paused = false;
             let mut hygiene = SessionHygiene::new();
+            let mut tinyasr_low_cpu = false;
             let mut queue: VecDeque<crate::audio_pipeline::SegmentedUtterance> = VecDeque::new();
             let mut last_vad = "listening";
             let mut last_partial_at = Instant::now();
             let mut last_partial_samples: usize = 0;
             let mut prev_partial_words: Vec<String> = Vec::new();
+            // Cache latest partial so natural silence commits reuse it at 0ms when 0 new speech frames arrived
+            let mut partial_cache: Option<(u64, usize, String)> = None;
             let partial_interval = Duration::from_millis(match model_id.as_str() {
-                "miskal-en" => 300,
-                "peel-listen-1" => 420,
-                "kirinki-110m" => 550,
-                _ => 700,
+                "peel-listen-1" => 480,
+                _ => 1150,
             });
+            let partial_rtf_cap: f32 = if model_id == "peel-listen-1" { 0.50 } else { 0.35 };
 
             let emit_vad = |next: &'static str, last: &mut &'static str| {
                 if *last != next {
@@ -362,9 +357,11 @@ impl SttManager {
                             queue.clear();
                             last_partial_samples = 0;
                             prev_partial_words.clear();
+                            partial_cache = None;
                             if let (ActiveBackend::TinyAsr(ref mut s), Some(m)) = (&mut backend, tinyasr_models_box) {
                                 if let Ok(fresh) = open_tinyasr_session(m, &cfg_clone) {
                                     *s = fresh;
+                                    tinyasr_low_cpu = false;
                                 }
                             }
                             hygiene.reset();
@@ -376,9 +373,11 @@ impl SttManager {
                             queue.clear();
                             last_partial_samples = 0;
                             prev_partial_words.clear();
+                            partial_cache = None;
                             if let (ActiveBackend::TinyAsr(ref mut s), Some(m)) = (&mut backend, tinyasr_models_box) {
                                 if let Ok(fresh) = open_tinyasr_session(m, &cfg_clone) {
                                     *s = fresh;
+                                    tinyasr_low_cpu = false;
                                 }
                             }
                             hygiene.reset();
@@ -416,29 +415,68 @@ impl SttManager {
 
                 if let ActiveBackend::TinyAsr(ref mut session) = backend {
                     if !chunk.is_empty() {
-                        // Drain stale backlog keeping only the newest ~0.6s so TinyASR stays locked to live speech
                         let mut batch = vec![chunk];
                         while let Ok(next) = pcm_rx.try_recv() {
                             batch.push(next);
                         }
-                        if batch.len() > 6 {
-                            let skip = batch.len() - 6;
-                            batch.drain(..skip);
+                        // Only shed if backlog truly exceeds ~4s (>64 chunks) — never drop normal 300-600ms re-decode bursts!
+                        let total_samples: usize = batch.iter().map(|b| b.len()).sum();
+                        if total_samples > SAMPLE_RATE * 4 {
+                            // Flush current session cleanly before jumping to newest ~1.5s live head
+                            let fin_ev = session.finish();
+                            let (fin_lines, _) = extract_text_events(&fin_ev);
+                            for line in fin_lines {
+                                let clean = filter_hallucinations(&line, strict_en, 1500, false);
+                                if !clean.is_empty() {
+                                    bus.emit(json!({ "type": "transcript", "text": clean, "utteranceEnd": true, "language": language }));
+                                    on_segment(clean, true);
+                                }
+                            }
+                            tinyasr_low_cpu = true;
+                            if let Some(m) = tinyasr_models_box {
+                                if let Ok(fresh) = open_tinyasr_session_with_mode(m, &cfg_clone, true, 1) {
+                                    *session = fresh;
+                                    hygiene.reset();
+                                }
+                            }
+                            let mut kept = 0usize;
+                            let mut keep_from = batch.len();
+                            for i in (0..batch.len()).rev() {
+                                kept += batch[i].len();
+                                keep_from = i;
+                                if kept >= (SAMPLE_RATE * 3) / 2 {
+                                    break;
+                                }
+                            }
+                            if keep_from > 0 {
+                                batch.drain(..keep_from);
+                            }
                         }
+
+                        // Coalesce queued PCM pieces into a single contiguous buffer so TinyASR processes cleanly without per-chunk overhead
+                        let combined: Vec<f32> = if batch.len() == 1 {
+                            batch.into_iter().next().unwrap()
+                        } else {
+                            let cap: usize = batch.iter().map(|b| b.len()).sum();
+                            let mut merged = Vec::with_capacity(cap);
+                            for b in batch {
+                                merged.extend_from_slice(&b);
+                            }
+                            merged
+                        };
 
                         let mut last_had_partial = false;
                         let mut committed_any = false;
-                        for piece in batch {
-                            if piece.is_empty() {
-                                continue;
-                            }
+                        if !combined.is_empty() {
                             let t0 = Instant::now();
-                            let ev = session.push(&piece);
+                            let ev = session.push(&combined);
                             let dt = t0.elapsed().as_secs_f32();
-                            let audio_s = piece.len() as f32 / SAMPLE_RATE as f32;
+                            let audio_s = combined.len() as f32 / SAMPLE_RATE as f32;
+                            let mut cur_ewma = 0.0_f32;
                             if audio_s > 0.0 {
                                 if let Ok(mut st) = status.lock() {
                                     st.ewma_rtf = 0.85 * st.ewma_rtf + 0.15 * (dt / audio_s);
+                                    cur_ewma = st.ewma_rtf;
                                 }
                             }
                             let (finals, partial) = extract_text_events(&ev);
@@ -451,7 +489,7 @@ impl SttManager {
                             }
                             for line in finals {
                                 committed_any = true;
-                                hygiene.mark_speech();
+                                hygiene.mark_commit();
                                 let clean = filter_hallucinations(&line, strict_en, 1500, false);
                                 if !clean.is_empty() {
                                     bus.emit(json!({
@@ -465,14 +503,34 @@ impl SttManager {
                                 bus.emit(json!({ "type": "interim", "text": "" }));
                                 emit_vad("listening", &mut last_vad);
                             }
+
+                            // Adaptive downgrade to low_cpu + beam 1 only if sustained CPU load pushes RTF > 0.65
+                            if !tinyasr_low_cpu && cur_ewma > 0.65 {
+                                tinyasr_low_cpu = true;
+                            }
                         }
 
-                        // Recycle TinyASR session right after commit (~75s) or quiet pause (~60s) to keep RAM & speed flat across hours
-                        let should_recycle = (committed_any && hygiene.should_commit_recycle())
+                        // Cleanly cut uninterrupted >45s monologues (tinyasr-web pattern) or recycle after commit/idle
+                        let forced_45s = hygiene.should_max_utterance_cut(last_had_partial);
+                        let should_recycle = forced_45s
+                            || (committed_any && hygiene.should_commit_recycle())
                             || hygiene.should_quiet_recycle(last_had_partial);
                         if should_recycle {
+                            if forced_45s {
+                                let fin_ev = session.finish();
+                                let (fin_lines, _) = extract_text_events(&fin_ev);
+                                for line in fin_lines {
+                                    let clean = filter_hallucinations(&line, strict_en, 1500, false);
+                                    if !clean.is_empty() {
+                                        bus.emit(json!({ "type": "transcript", "text": clean, "utteranceEnd": true, "language": language }));
+                                        on_segment(clean, true);
+                                    }
+                                }
+                                bus.emit(json!({ "type": "interim", "text": "" }));
+                            }
                             if let Some(m) = tinyasr_models_box {
-                                if let Ok(fresh) = open_tinyasr_session(m, &cfg_clone) {
+                                let beam = if tinyasr_low_cpu { 1 } else { cfg_clone.beam.clamp(1, 2) };
+                                if let Ok(fresh) = open_tinyasr_session_with_mode(m, &cfg_clone, tinyasr_low_cpu, beam) {
                                     *session = fresh;
                                     hygiene.reset();
                                 }
@@ -494,18 +552,20 @@ impl SttManager {
                         emit_vad("speaking", &mut last_vad);
                         let cur_len = segmenter.current_audio().len();
                         let cur_rtf = status.lock().map(|s| s.ewma_rtf).unwrap_or(0.0);
-                        // Real-time streaming partials for Peel Listen 1, Kirinki-110M, and Parakeet v2
-                        // (self-throttles if EWMA RTF >= 0.55 so live CPU never falls behind!)
-                        if cur_rtf < 0.55
+                        // Self-throttled streaming partials for Peel Listen 1 & Parakeet v2
+                        if cur_rtf < partial_rtf_cap
                             && last_partial_at.elapsed() >= partial_interval
-                            && cur_len >= 7200
-                            && cur_len >= last_partial_samples + 4800
+                            && cur_len >= 8000
+                            && cur_len >= last_partial_samples + 6400
                         {
                             last_partial_at = Instant::now();
                             last_partial_samples = cur_len;
-                            let max_win = (4.5 * SAMPLE_RATE as f32) as usize;
                             let live_audio = segmenter.current_audio();
-                            let win = if live_audio.len() > max_win {
+                            let seg_start = segmenter.current_start_sample();
+                            let seg_speech_frames = segmenter.speech_frames();
+                            let max_win = (6.0 * SAMPLE_RATE as f32) as usize;
+                            let truncated = live_audio.len() > max_win;
+                            let win = if truncated {
                                 &live_audio[live_audio.len() - max_win..]
                             } else {
                                 live_audio
@@ -517,8 +577,6 @@ impl SttManager {
                             };
                             let partial_res = match &mut backend {
                                 ActiveBackend::Sherpa(eng) => eng.transcribe(&prepared),
-                                ActiveBackend::Kirinki(eng) => eng.transcribe(&prepared),
-                                ActiveBackend::Miskal(eng) => eng.transcribe_partial(&prepared),
                                 ActiveBackend::TinyAsr(_) => Ok(String::new()),
                             };
                             if let Ok(raw) = partial_res {
@@ -527,6 +585,9 @@ impl SttManager {
                                 }
                                 let clean = filter_hallucinations(&raw, strict_en, segmenter.current_duration_ms(), false);
                                 if !clean.is_empty() {
+                                    if !truncated {
+                                        partial_cache = Some((seg_start, seg_speech_frames, clean.clone()));
+                                    }
                                     let words: Vec<String> = clean.split_whitespace().map(str::to_string).collect();
                                     let mut shared = 0usize;
                                     for (a, b) in prev_partial_words.iter().zip(words.iter()) {
@@ -556,35 +617,51 @@ impl SttManager {
                     prev_partial_words.clear();
                     let dur_ms = (job.audio.len() as u64 * 1000) / SAMPLE_RATE as u64;
                     if dur_ms < 240 {
+                        partial_cache = None;
                         continue;
                     }
-                    emit_vad("processing", &mut last_vad);
-                    let prepared = if input_profile == "soundboard" {
-                        job.audio
+                    // Reuse latest full-utterance partial at 0ms cost when natural silence added 0 new speech frames
+                    let cached_text = if !job.forced {
+                        partial_cache
+                            .take()
+                            .filter(|(s_start, s_frames, _)| {
+                                *s_start == job.start_sample && *s_frames == job.speech_frames
+                            })
+                            .map(|(_, _, t)| t)
                     } else {
-                        normalize_quiet_audio(&job.audio, 0.08, 0.008, 2.2)
+                        partial_cache = None;
+                        None
                     };
-                    let cur_rtf_for_final = status.lock().map(|s| s.ewma_rtf).unwrap_or(0.0);
-                    let t0 = Instant::now();
-                    let decoded = match &mut backend {
-                        ActiveBackend::Sherpa(eng) => eng.transcribe(&prepared),
-                        ActiveBackend::Kirinki(eng) => eng.transcribe(&prepared),
-                        ActiveBackend::Miskal(eng) => eng.transcribe_final(&prepared, cur_rtf_for_final > 0.25),
-                        ActiveBackend::TinyAsr(_) => Ok(String::new()),
-                    };
-                    let dt = t0.elapsed().as_secs_f32();
-                    let audio_s = (dur_ms as f32) / 1000.0;
-                    if audio_s > 0.0 {
-                        if let Ok(mut st) = status.lock() {
-                            st.ewma_rtf = 0.75 * st.ewma_rtf + 0.25 * (dt / audio_s);
-                        }
-                    }
                     let start_ms = (job.start_sample * 1000) / SAMPLE_RATE as u64;
                     let end_ms = (job.end_sample * 1000) / SAMPLE_RATE as u64;
                     let forced = job.forced;
                     let low_rms = job.low_rms;
-                    // Flush decoded audio buffers immediately after inference so RAM stays flat across multi-hour sermons
-                    drop(prepared);
+
+                    let decoded = if let Some(hit) = cached_text {
+                        Ok(hit)
+                    } else {
+                        emit_vad("processing", &mut last_vad);
+                        let prepared = if input_profile == "soundboard" {
+                            job.audio
+                        } else {
+                            normalize_quiet_audio(&job.audio, 0.08, 0.008, 2.2)
+                        };
+                        let t0 = Instant::now();
+                        let res = match &mut backend {
+                            ActiveBackend::Sherpa(eng) => eng.transcribe(&prepared),
+                            ActiveBackend::TinyAsr(_) => Ok(String::new()),
+                        };
+                        let dt = t0.elapsed().as_secs_f32();
+                        let audio_s = (dur_ms as f32) / 1000.0;
+                        if audio_s > 0.0 {
+                            if let Ok(mut st) = status.lock() {
+                                st.ewma_rtf = 0.75 * st.ewma_rtf + 0.25 * (dt / audio_s);
+                            }
+                        }
+                        // Flush decoded audio buffers immediately after inference so RAM stays flat across multi-hour sermons
+                        drop(prepared);
+                        res
+                    };
                     if stop_clone.load(Ordering::Relaxed) || paused {
                         continue;
                     }
@@ -626,15 +703,21 @@ impl SttManager {
                 }
                 self.cmd_tx = Some(cmd_tx);
                 self.stop_flag = Some(stop_flag);
+                self.worker_handle = Some(handle);
                 Ok(())
             }
             Ok(Err(e)) => {
+                let _ = handle.join();
                 let mut st = self.status.lock().unwrap();
                 st.state = "error".to_string();
                 st.last_error = Some(e.clone());
                 Err(e)
             }
-            Err(_) => Err("STT worker startup timed out".to_string()),
+            Err(_) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                let _ = cmd_tx.send(WorkerCmd::Stop);
+                Err("STT worker startup timed out".to_string())
+            }
         }
     }
 }
